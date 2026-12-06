@@ -9,7 +9,8 @@
 #   * asks for the vCenter and ONTAP logins and saves them in ./data, readable by this account only.
 #     PowerShell can't encrypt them on Linux as it does on Windows.
 #   * finds Guacamole on this host (guacamole/install-guacamole.sh) for the Connect button
-#   * installs and starts the vlab-portal service
+#   * installs and starts the vlab-portal service. With --labbuilder-vars it also sets up
+#     linux/diagrams.sh, which gives templates that have no diagram one from LabBuilder
 #
 # Run as the account that will own the portal, not root:
 #   ./install.sh [--port 8090] [--labbuilder-vars ~/LabBuilder/vars/main.yml] [--guacamole-url URL] [--guacamole-key KEY]
@@ -172,7 +173,31 @@ Restart=always
 [Install]
 WantedBy=default.target
 UNIT
+  # templates without a diagram get one from LabBuilder (linux/diagrams.sh) whenever the portal's list changes
+  LB_DIR=""; [[ -z "$LB_VARS" ]] || LB_DIR="$(cd "$(dirname "$LB_VARS")/.." && pwd)"
+  if [[ -n "$LB_DIR" && -x "$LB_DIR/scripts/inv2drawio.py" ]]; then
+    U="$HOME/.config/systemd/user"; mkdir -p "$U"
+    cat > "$U/vlab-portal-diagrams.path" <<UNIT
+[Unit]
+Description=vLab Portal: the list of templates without a diagram changed
+[Path]
+PathChanged=$ROOT/data/diagrams-wanted.txt
+[Install]
+WantedBy=default.target
+UNIT
+    # a login shell, so LabBuilder's Python venv is active as it is in a terminal
+    cat > "$U/vlab-portal-diagrams.service" <<UNIT
+[Unit]
+Description=vLab Portal: get missing diagrams from LabBuilder
+[Service]
+Type=oneshot
+Environment="LABBUILDER_DIR=$LB_DIR"
+ExecStart=/bin/bash -lc $ROOT/linux/diagrams.sh
+UNIT
+    info "Missing diagrams come from LabBuilder ($LB_DIR)."
+  fi
   systemctl --user daemon-reload
+  [[ ! -f "$HOME/.config/systemd/user/vlab-portal-diagrams.path" ]] || systemctl --user enable -q --now vlab-portal-diagrams.path
   systemctl --user restart vlab-portal.service
   ok=0
   for _ in $(seq 1 30); do

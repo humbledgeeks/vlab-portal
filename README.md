@@ -243,6 +243,8 @@ sudo loginctl enable-linger $USER                                               
 
 It shows what it found (vCenter, cluster, vSwitch, WAN port group, VLAN start, ONTAP cluster, SVM and `ontap_vol_labs` as the datastore) and asks before using it. It then offers to copy the vCenter and ONTAP logins from that file (and from `secrets.yml` next to it) and asks only for what LabBuilder doesn't hold: the portal's name, the lab numbering and the RDP login. This needs a vSphere-style vars file; without a `vcenter_address` it asks the questions as usual. LabBuilder's own `setup.sh` passes this option for you.
 
+With this option the portal also **gets missing diagrams from LabBuilder**. A template that has no picture in `catalog/`, and whose name is a LabBuilder blueprint (`inventories/<name>.yml`), gets the one LabBuilder draws with `make diagram <name>`, within a minute or two of the template appearing. A picture you uploaded is never replaced; to get LabBuilder's again, delete yours from `catalog/`. To run it by hand: `linux/diagrams.sh`. Its log: `journalctl --user-unit vlab-portal-diagrams`.
+
 Options: `--port 8091` for a different port, `--labbuilder-vars FILE`, `--skip-credentials`, `--skip-service`. Re-running `./install.sh` is safe: it keeps settings, logins and users.
 
 What differs from Windows:
