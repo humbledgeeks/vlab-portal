@@ -1,6 +1,7 @@
 # Shared helpers for the vLab Portal engine: settings, credentials, connections.
 # Dot-source this file. Settings come from ..\config.json; credentials from ..\data\*.cred.xml
-# (Export-Clixml, encrypted for the Windows account that runs the portal).
+# (Export-Clixml: encrypted for the Windows account that runs the portal; on Linux PowerShell can't
+# encrypt them, so install.sh keeps the files readable by the portal's account only).
 $ErrorActionPreference = 'Stop'
 $WarningPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
