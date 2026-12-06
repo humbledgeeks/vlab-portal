@@ -31,7 +31,7 @@ step() { printf '\n==> %s\n' "$1"; }
 info() { printf '    %s\n' "$1"; }
 warn() { printf '    ! %s\n' "$1"; }
 die()  { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
-ask()  { local a; read -r -p "    $1 [$2]: " a; printf '%s' "${a:-$2}"; }
+ask()  { local a; read -r -p "    $1${2:+ [$2]}: " a; printf '%s' "${a:-$2}"; }   # [default] shown only when there is one
 ask_required() { local v=""; while [[ -z "$v" ]]; do v="$(ask "$1" "$2")"; done; printf '%s' "$v"; }
 # runs linux/setup.ps1 inside the image, with config.json and data/ mounted; input on stdin
 helper() {
