@@ -159,8 +159,9 @@ UNIT
     info "  sudo loginctl enable-linger $USER"
   fi
   if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active -q firewalld; then
-    if ! firewall-cmd --list-ports 2>/dev/null | grep -qw "$PORT/tcp"; then
-      warn "firewalld is on and port $PORT is closed. Open it with:"
+    # listing the ports needs root on some hosts; then we can't tell, so say how to open it anyway
+    if ports="$(firewall-cmd --list-ports 2>/dev/null)" && grep -qw "$PORT/tcp" <<<"$ports"; then :; else
+      warn "firewalld is on. If port $PORT is not open yet, open it with:"
       info "  sudo firewall-cmd --permanent --add-port=$PORT/tcp && sudo firewall-cmd --reload"
     fi
   fi
