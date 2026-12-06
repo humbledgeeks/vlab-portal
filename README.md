@@ -8,6 +8,8 @@ vLab 2.0 is the successor to [madlabber/vlab](https://github.com/madlabber/vlab)
 * **Brownfield** (vlab 1.x already installed): the installer imports vlab 1.x's settings, saved credentials, descriptions and diagrams once. Existing templates and lab copies appear automatically, and vlab 1.x is left untouched.
 * **Greenfield** (new site): the installer asks for vCenter and ONTAP settings and credentials, the same way vlab 1.x's installer did.
 
+**Author:** Sean Hatfield ([madlabber](https://github.com/madlabber)), creator of vlab and [LabBuilder](https://github.com/madlabber/LabBuilder). **Contributor:** Allen ([humbledgeeks](https://github.com/humbledgeeks)).
+
 ---
 
 ## Contents
@@ -389,5 +391,6 @@ Logs: `logs\portal.log` (server), each job's log on **Activity**, and `podman lo
 
 ## Credits
 
-* vLab Portal builds on the design of **vlab** by Sean ([madlabber](https://github.com/madlabber)): FlexClone lab copies, the `lab_*` naming and the catalog files. It contains no vlab code, and the engine is a new implementation.
+* **Author:** Sean Hatfield ([madlabber](https://github.com/madlabber)). vLab Portal builds on the design of his **vlab**: FlexClone lab copies, the `lab_*` naming and the catalog files. It contains no vlab code, and the engine is a new implementation.
+* **Contributor:** Allen ([humbledgeeks](https://github.com/humbledgeeks)).
 * Remote desktop by [Apache Guacamole](https://guacamole.apache.org/).
