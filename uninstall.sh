@@ -11,6 +11,7 @@ if [[ -f "$UNIT" ]] && grep -q "Volume=$ROOT/data:" "$UNIT"; then
   systemctl --user stop vlab-portal.service 2>/dev/null || true
   rm -f "$UNIT"
   systemctl --user daemon-reload
+  systemctl --user reset-failed vlab-portal.service 2>/dev/null || true
   echo 'Removed the vlab-portal service.'
 elif [[ -f "$UNIT" ]]; then
   echo "The vlab-portal service belongs to another folder; left alone."

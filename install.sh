@@ -137,6 +137,8 @@ Description=vLab Portal
 [Container]
 Image=localhost/vlab-portal:latest
 ContainerName=vlab-portal
+# an init process passes the stop signal on to node, so the portal stops at once and cleanly
+RunInit=true
 PublishPort=$PORT:$PORT
 Volume=$ROOT/config.json:/portal/config.json:z
 Volume=$ROOT/data:/portal/data:z
