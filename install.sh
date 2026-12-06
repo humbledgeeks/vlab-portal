@@ -4,21 +4,24 @@
 #
 #   * builds the portal image: Node 24, PowerShell 7, VCF.PowerCLI and NetApp.ONTAP (nothing is
 #     installed on the host itself)
-#   * asks for the lab settings (or keeps an existing config.json, e.g. one copied from Windows)
+#   * asks for the lab settings (or keeps an existing config.json, e.g. one copied from Windows).
+#     With --labbuilder-vars it offers to take them, and the two logins, from LabBuilder's main vars file
 #   * asks for the vCenter and ONTAP logins and saves them in ./data, readable by this account only.
 #     PowerShell can't encrypt them on Linux as it does on Windows.
 #   * finds Guacamole on this host (guacamole/install-guacamole.sh) for the Connect button
 #   * installs and starts the vlab-portal service
 #
 # Run as the account that will own the portal, not root:
-#   ./install.sh [--port 8090] [--guacamole-url URL] [--guacamole-key KEY] [--skip-credentials] [--skip-service]
+#   ./install.sh [--port 8090] [--labbuilder-vars ~/LabBuilder/vars/main.yml] [--guacamole-url URL] [--guacamole-key KEY]
+#                [--skip-credentials] [--skip-service]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PORT=""; GUAC_URL=""; GUAC_KEY=""; SKIP_CRED=0; SKIP_SVC=0
+PORT=""; GUAC_URL=""; GUAC_KEY=""; SKIP_CRED=0; SKIP_SVC=0; LB_VARS=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --port) PORT="$2"; shift 2 ;;
+    --labbuilder-vars) LB_VARS="$2"; shift 2 ;;
     --guacamole-url) GUAC_URL="$2"; shift 2 ;;
     --guacamole-key) GUAC_KEY="$2"; shift 2 ;;
     --skip-credentials) SKIP_CRED=1; shift ;;
@@ -39,12 +42,16 @@ helper() {
     localhost/vlab-portal pwsh -NoProfile -NonInteractive -File /portal/linux/setup.ps1 -Action "$1"
 }
 value() { sed -n "s/^$1=//p" <<<"$2"; }
+yes_no() { local a; a="$(ask "$1 (y/n)" y)"; [[ "$a" == [Yy]* ]]; }
+# LabBuilder's main vars file, then its secrets file when there is one (its values win)
+lb_vars() { cat "$LB_VARS"; echo; local sec; sec="$(dirname "$LB_VARS")/secrets.yml"; if [[ -f "$sec" ]]; then cat "$sec"; fi; }
 
 # ------------------------------------------------------------------------------- checks
 step 'Checking prerequisites'
 [[ $EUID -ne 0 ]] || die 'Run this as the account that will own the portal, not root (it runs as a rootless container).'
 command -v podman >/dev/null 2>&1 || die 'podman is not installed:  sudo dnf install -y podman'
 [[ "$ROOT" != *[[:space:]]* ]] || die "Install the portal in a path without spaces (now: $ROOT)."
+[[ -z "$LB_VARS" || -r "$LB_VARS" ]] || die "Can't read the LabBuilder vars file: $LB_VARS"
 mkdir -p "$ROOT/data" "$ROOT/catalog" "$ROOT/logs"
 chmod 700 "$ROOT/data"
 [[ -f "$ROOT/config.json" ]] || ( umask 077; : > "$ROOT/config.json" )
@@ -66,7 +73,21 @@ if [[ -n "$(value vcenter "$have")" ]]; then
 else
   step 'Lab infrastructure settings'
   answers="port=${PORT:-8090}"$'\n'
-  add() { answers+="$1=$(ask_required "$2" "$3")"$'\n'; }
+  preset=""   # settings taken from LabBuilder; those questions are not asked
+  if [[ -n "$LB_VARS" ]]; then
+    found="$(lb_vars | helper labbuilder)"
+    LB_LOGINS="$(value logins "$found")"
+    if [[ -n "$(value vcenter "$found")" ]]; then
+      info "LabBuilder's settings ($LB_VARS):"
+      while IFS='=' read -r k v; do [[ "$k" == logins ]] || printf '      %-13s %s\n' "$k" "$v"; done <<<"$found"
+      if yes_no 'Use these for the portal?'; then preset="$found"; else LB_LOGINS=""; fi
+    else
+      info "No vCenter in $LB_VARS (the portal needs a vCenter and ONTAP); asking instead."
+      LB_LOGINS=""
+    fi
+    unset found
+  fi
+  add() { local v; v="$(value "$1" "$preset")"; answers+="$1=${v:-$(ask_required "$2" "$3")}"$'\n'; }
   add siteName     'Portal name shown in the browser' 'vLab Portal'
   add vcenter      'vCenter server (FQDN or IP)' ''
   add cluster      'vSphere cluster that runs the labs' ''
@@ -109,6 +130,9 @@ if [[ -n "$(value guacamole "$have")" ]]; then info "Connect button uses $(value
 # ---------------------------------------------------------------------------- credentials
 if [[ $SKIP_CRED -eq 0 ]]; then
   step 'vCenter / ONTAP logins (saved in ./data, readable by this account only; not encrypted on Linux)'
+  if [[ -n "${LB_LOGINS:-}" ]] && yes_no "Copy the saved login(s) from LabBuilder's vars too (${LB_LOGINS//,/ and })?"; then
+    lb_vars | helper labbuildercred >/dev/null
+  fi
   for c in "vcenter|vCenter $(value vcenter "$have")|administrator@vsphere.local" "ontap|ONTAP cluster $(value ontap "$have")|admin"; do
     IFS='|' read -r name what default_user <<<"$c"
     if [[ -f "$ROOT/data/$name.cred.xml" && "$(printf '%s\n' "$name" | helper credok)" == ok ]]; then

@@ -6,10 +6,34 @@
       -Action cred     stdin: name, user, password            -> writes /portal/data/<name>.cred.xml
       -Action credok   stdin: name                            -> 'ok' if that saved login can be read here
       -Action test                                            -> tries vCenter and ONTAP with the saved logins
+      -Action labbuilder      stdin: a LabBuilder main vars file (and its secrets file, if any)
+                                                              -> prints the portal settings it holds, as key=value lines
+      -Action labbuildercred  stdin: the same                 -> saves the vCenter and ONTAP logins it holds
 #>
-param([Parameter(Mandatory)][ValidateSet('config', 'cred', 'credok', 'test')][string]$Action)
+param([Parameter(Mandatory)][ValidateSet('config', 'cred', 'credok', 'test', 'labbuilder', 'labbuildercred')][string]$Action)
 $ErrorActionPreference = 'Stop'; $WarningPreference = 'SilentlyContinue'; $ProgressPreference = 'SilentlyContinue'
 $CfgPath = '/portal/config.json'; $DataDir = '/portal/data'
+
+function Save-Login([string]$name, [string]$user, [string]$pw) {
+    $file = Join-Path $DataDir "$name.cred.xml"
+    [pscredential]::new($user, (ConvertTo-SecureString $pw -AsPlainText -Force)) | Export-Clixml $file
+    chmod 600 $file
+}
+
+# LabBuilder's vars files are flat "key: value" YAML. This reads the top-level scalars only (a later
+# line wins, so the secrets file overrides the main one) and skips values that are Jinja expressions.
+function Read-LabBuilderVars {
+    $v = @{}
+    while ($null -ne ($line = [Console]::In.ReadLine())) {
+        if ($line -notmatch '^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$') { continue }
+        $key = $Matches[1]; $val = $Matches[2].Trim()
+        if ($val -match '^"((?:[^"\\]|\\.)*)"') { $val = $Matches[1] -replace '\\(.)', '$1' }
+        elseif ($val -match "^'((?:[^']|'')*)'") { $val = $Matches[1] -replace "''", "'" }
+        else { $val = ($val -replace '\s+#.*$', '').Trim() }
+        if ($val -and $val -notmatch '\{\{') { $v[$key] = $val }
+    }
+    $v
+}
 
 switch ($Action) {
     'config' {
@@ -47,9 +71,7 @@ switch ($Action) {
         $name = [Console]::In.ReadLine(); $user = [Console]::In.ReadLine(); $pw = [Console]::In.ReadLine()
         if ($name -notin 'vcenter', 'ontap') { throw "Unknown credential '$name'." }
         if (-not $user -or -not $pw) { throw "No credentials entered for $name." }
-        $file = Join-Path $DataDir "$name.cred.xml"
-        [pscredential]::new($user, (ConvertTo-SecureString $pw -AsPlainText -Force)) | Export-Clixml $file
-        chmod 600 $file
+        Save-Login $name $user $pw
         "saved"
     }
     'credok' {
@@ -73,5 +95,19 @@ switch ($Action) {
             "    ONTAP OK: $(@(Get-NcVol -Name 'lab_*' -Vserver $cfg.ontap.svm).Count) lab volume(s) on SVM $($cfg.ontap.svm)"
         } catch { $ok = $false; "    ! ONTAP test failed: $($_.Exception.Message)" }
         if (-not $ok) { exit 1 }
+    }
+    'labbuilder' {
+        $v = Read-LabBuilderVars
+        # portal setting = LabBuilder variable
+        $map = [ordered]@{ vcenter = 'vcenter_address'; cluster = 'vcenter_cluster'; vswitch = 'esxi_vswitch'; wanPortgroup = 'vm_network'
+                           vlanBase = 'vlan_start'; ontapCluster = 'ontap_address'; svm = 'ontap_svm_name'; datastore = 'ontap_vol_labs' }
+        foreach ($k in $map.Keys) { if ($v[$map[$k]]) { "$k=$($v[$map[$k]])" } }
+        "logins=$((@('vcenter', 'ontap') | Where-Object { $v["${_}_username"] -and $v["${_}_password"] }) -join ',')"
+    }
+    'labbuildercred' {
+        $v = Read-LabBuilderVars
+        foreach ($name in 'vcenter', 'ontap') {
+            if ($v["${name}_username"] -and $v["${name}_password"]) { Save-Login $name $v["${name}_username"] $v["${name}_password"]; "saved=$name" }
+        }
     }
 }

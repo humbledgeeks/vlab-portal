@@ -235,7 +235,15 @@ sudo firewall-cmd --permanent --add-port=8090/tcp && sudo firewall-cmd --reload 
 sudo loginctl enable-linger $USER                                                # keep running after logout and at boot
 ```
 
-Options: `--port 8091` for a different port, `--skip-credentials`, `--skip-service`. Re-running `./install.sh` is safe: it keeps settings, logins and users.
+**With LabBuilder on the same host**, the installer can take the settings from LabBuilder's main vars file, so you don't enter them twice:
+
+```bash
+./install.sh --labbuilder-vars ~/LabBuilder/vars/main.yml
+```
+
+It shows what it found (vCenter, cluster, vSwitch, WAN port group, VLAN start, ONTAP cluster, SVM and `ontap_vol_labs` as the datastore) and asks before using it. It then offers to copy the vCenter and ONTAP logins from that file (and from `secrets.yml` next to it) and asks only for what LabBuilder doesn't hold: the portal's name, the lab numbering and the RDP login. This needs a vSphere-style vars file; without a `vcenter_address` it asks the questions as usual. LabBuilder's own `setup.sh` passes this option for you.
+
+Options: `--port 8091` for a different port, `--labbuilder-vars FILE`, `--skip-credentials`, `--skip-service`. Re-running `./install.sh` is safe: it keeps settings, logins and users.
 
 What differs from Windows:
 
