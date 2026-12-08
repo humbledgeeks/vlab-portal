@@ -198,6 +198,8 @@ UNIT
   fi
   systemctl --user daemon-reload
   [[ ! -f "$HOME/.config/systemd/user/vlab-portal-diagrams.path" ]] || systemctl --user enable -q --now vlab-portal-diagrams.path
+  # the path unit runs only when the list changes; one run now covers a list from before this install
+  [[ ! -f "$HOME/.config/systemd/user/vlab-portal-diagrams.path" ]] || systemctl --user start --no-block vlab-portal-diagrams.service || true
   systemctl --user restart vlab-portal.service
   ok=0
   for _ in $(seq 1 30); do
