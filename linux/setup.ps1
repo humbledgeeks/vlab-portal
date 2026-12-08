@@ -23,15 +23,17 @@ function Save-Login([string]$name, [string]$user, [string]$pw) {
 # LabBuilder's vars files are flat "key: value" YAML. This reads the top-level scalars only (a later
 # line wins, so the secrets file overrides the main one) and skips values that are Jinja expressions.
 function Read-LabBuilderVars {
-    $v = @{}
+    $v = @{}; $seen = @{}
     while ($null -ne ($line = [Console]::In.ReadLine())) {
         if ($line -notmatch '^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$') { continue }
-        $key = $Matches[1]; $val = $Matches[2].Trim()
+        $key = $Matches[1]; $val = $Matches[2].Trim(); $seen[$key] = $true
         if ($val -match '^"((?:[^"\\]|\\.)*)"') { $val = $Matches[1] -replace '\\(.)', '$1' }
         elseif ($val -match "^'((?:[^']|'')*)'") { $val = $Matches[1] -replace "''", "'" }
         else { $val = ($val -replace '\s+#.*$', '').Trim() }
         if ($val -and $val -notmatch '\{\{') { $v[$key] = $val }
     }
+    # LabBuilder itself uses 'admin' when ontap_username is not defined (playbooks/prep.yml)
+    if (-not $seen['ontap_username']) { $v['ontap_username'] = 'admin' }
     $v
 }
 
