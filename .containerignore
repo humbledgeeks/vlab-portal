@@ -1,0 +1,8 @@
+.git
+node_modules
+runtime
+data
+logs
+config.json
+catalog
+guacamole

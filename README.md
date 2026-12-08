@@ -8,6 +8,8 @@ vLab 2.0 is the successor to [madlabber/vlab](https://github.com/madlabber/vlab)
 * **Brownfield** (vlab 1.x already installed): the installer imports vlab 1.x's settings, saved credentials, descriptions and diagrams once. Existing templates and lab copies appear automatically, and vlab 1.x is left untouched.
 * **Greenfield** (new site): the installer asks for vCenter and ONTAP settings and credentials, the same way vlab 1.x's installer did.
 
+**Author:** Sean Hatfield ([madlabber](https://github.com/madlabber)), creator of vlab and [LabBuilder](https://github.com/madlabber/LabBuilder). **Contributor:** Allen ([humbledgeeks](https://github.com/humbledgeeks)).
+
 ---
 
 ## Contents
@@ -18,6 +20,8 @@ vLab 2.0 is the successor to [madlabber/vlab](https://github.com/madlabber/vlab)
 5. [Step 2 – Install the portal](#step-2--install-the-portal)
    * [Brownfield (vlab 1.x installed)](#brownfield-vlab-1x-installed)
    * [Greenfield (new site)](#greenfield-new-site)
+   * [Linux (container)](#linux-container)
+   * [Moving a Windows install to Linux](#moving-a-windows-install-to-linux)
 6. [Step 3 – First sign-in and adding users](#step-3--first-sign-in-and-adding-users)
 7. [Using the portal](#using-the-portal)
 8. [Lab snapshots and restore](#lab-snapshots-and-restore)
@@ -73,6 +77,12 @@ flowchart LR
 * A Windows account that is a local administrator. The portal runs as this account, and its saved credentials are encrypted for this account only.
 * Internet access during install to `nodejs.org`, `registry.npmjs.org` and `www.powershellgallery.com` (the last only if the modules aren't installed).
 * About 300 MB of disk space and 1 GB RAM.
+
+**Portal server (Linux, as a container)**: an alternative to the Windows server
+* RHEL, Rocky or Alma 9+ with `podman` and `git`. Tested on RHEL 9.9. The same host can run Guacamole.
+* A normal (non-root) account. The portal runs as a rootless container under it.
+* Internet access during install to `registry.access.redhat.com`, `packages.microsoft.com`, `www.powershellgallery.com` and `registry.npmjs.org`.
+* About 2 GB of disk space for the image. Nothing else is installed on the host.
 
 **vSphere**
 * vCenter with a cluster of ESXi hosts and a **standard vSwitch** present on every host in it.
@@ -197,6 +207,73 @@ It then installs **VCF.PowerCLI** and **NetApp.ONTAP** if they're missing (a few
 For an unattended install, pass `-SettingsFile settings.json`, containing the keys `siteName, vcenter, cluster, vswitch, wanPortgroup, vlanBase, ontapCluster, svm, datastore, firstId, autostart, rdpDomain, rdpUser, rdpPassword`. Credentials are still prompted for, unless `data\*.cred.xml` already exist.
 
 Next, add lab templates (see [Lab templates](#lab-templates)). The catalog stays empty until at least one `lab_*` volume exists.
+
+### Linux (container)
+
+The portal also runs on a Linux host as a rootless Podman container, next to Guacamole. The image holds Node 24, PowerShell 7, VCF.PowerCLI and NetApp.ONTAP, so nothing is installed on the host itself. The engine and the portal are the same code as on Windows.
+
+As the account that will own the portal (not root), in a path **without spaces**:
+
+```bash
+git clone https://github.com/humbledgeeks/vlab-portal.git ~/vlab-portal
+cd ~/vlab-portal
+./install.sh
+```
+
+The installer:
+
+1. builds the image (several minutes the first time, seconds after that);
+2. asks for the settings in the [greenfield](#greenfield-new-site) table, or keeps an existing `config.json`;
+3. asks for the vCenter and ONTAP logins and tests both connections;
+4. finds Guacamole on the same host (Step 1) and sets up the **Connect** button by itself. For a Guacamole on another host it asks for the URL and key, or pass `--guacamole-url` and `--guacamole-key`;
+5. installs and starts the `vlab-portal` service, which also starts at boot.
+
+If it prints them, run its two `sudo` lines:
+
+```bash
+sudo firewall-cmd --permanent --add-port=8090/tcp && sudo firewall-cmd --reload   # open the port
+sudo loginctl enable-linger $USER                                                # keep running after logout and at boot
+```
+
+**With LabBuilder on the same host**, the installer can take the settings from LabBuilder's main vars file, so you don't enter them twice:
+
+```bash
+./install.sh --labbuilder-vars ~/LabBuilder/vars/main.yml
+```
+
+It shows what it found (vCenter, cluster, vSwitch, WAN port group, VLAN start, ONTAP cluster, SVM and `ontap_vol_labs` as the datastore) and asks before using it. It then offers to copy the vCenter and ONTAP logins from that file (and from `secrets.yml` next to it) and asks only for what LabBuilder doesn't hold: the portal's name, the lab numbering and the RDP login. This needs a vSphere-style vars file; without a `vcenter_address` it asks the questions as usual. LabBuilder's own `setup.sh` passes this option for you.
+
+With this option the portal also **gets missing diagrams from LabBuilder**. A template that has no picture in `catalog/`, and whose name is a LabBuilder blueprint (`inventories/<name>.yml`), gets the one LabBuilder draws with `make diagram <name>`, within a minute or two of the template appearing. A picture you uploaded is never replaced; to get LabBuilder's again, delete yours from `catalog/`. To run it by hand: `linux/diagrams.sh`. Its log: `journalctl --user-unit vlab-portal-diagrams`.
+
+Options: `--port 8091` for a different port, `--labbuilder-vars FILE`, `--skip-credentials`, `--skip-service`. Re-running `./install.sh` is safe: it keeps settings, logins and users.
+
+What differs from Windows:
+
+| | Windows | Linux |
+|---|---|---|
+| Runs as | scheduled task "vLab Portal" | `systemctl --user status vlab-portal` |
+| Server log | `logs\portal.log` | `journalctl --user -u vlab-portal -f` |
+| Update | `.\update.ps1` | `./update.sh` |
+| Uninstall | `.\uninstall.ps1 -RemoveData` | `./uninstall.sh --remove-data` |
+| Saved vCenter and ONTAP logins | encrypted for the Windows account | **not encrypted**: PowerShell can't do that on Linux. They are protected by file permissions only (`data/` is mode 700, the files 600) |
+| vlab 1.x import (brownfield) | yes | no; put any `<lab>.conf` files in `catalog/` |
+| Diagram and `.conf` file names | any case | must match the template name exactly, including case |
+
+### Moving a Windows install to Linux
+
+The portal's state is `config.json`, the `catalog\` folder and the database in `data\`. The saved logins can't be moved, because Windows encrypted them for its own account; the Linux installer asks for them again.
+
+1. **On Windows**, stop the portal and disable its task, so that only one portal ever runs against the labs:
+   ```powershell
+   Stop-ScheduledTask -TaskName 'vLab Portal'; Disable-ScheduledTask -TaskName 'vLab Portal'
+   Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.ExecutablePath -like 'C:\vlab-portal\runtime\*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+   ```
+2. **Copy to the Linux host**: `config.json`, everything in `catalog\`, and `data\portal.db` together with `data\portal.db-wal` (the latest changes may still be in the `-wal` file). Leave `data\*.cred.xml` behind.
+3. **On Linux**, clone the repo as above, then put `config.json` in the clone's folder, the catalog files in `catalog/` and the database files in `data/`.
+4. Run `./install.sh`. It keeps the settings, asks for the two logins and starts the portal.
+5. Sign in with your existing account. Users, permissions, lab ownership and history come across.
+
+To go back: `systemctl --user stop vlab-portal` on Linux, then `Enable-ScheduledTask` and `Start-ScheduledTask -TaskName 'vLab Portal'` on Windows. Anything done in the Linux portal in between is not in the Windows database.
 
 ## Step 3 – First sign-in and adding users
 
@@ -345,6 +422,7 @@ Stop-ScheduledTask 'vLab Portal'; Start-ScheduledTask 'vLab Portal'
 * **Backup**: copy `data\` (database and credentials), `catalog\` and `config.json`.
 * **Move to a new server**: install there, stop the task, copy `data\portal.db` and `catalog\` across, start the task. Credentials must be re-entered on the new server, since they are encrypted per machine and account.
 * **Uninstall**: `.\uninstall.ps1` removes the boot task and firewall rule and keeps `data\`. Add `-RemoveData` to delete users and history. Labs, vCenter and ONTAP are untouched.
+* **On Linux**: `./update.sh` runs `git pull`, rebuilds the image, backs up `data/portal.db` and restarts the portal. `./uninstall.sh` removes the service and the image and keeps `data/`; add `--remove-data` to delete users and history. Backup is the same three things.
 
 ## Security notes
 
@@ -353,6 +431,7 @@ Stop-ScheduledTask 'vLab Portal'; Start-ScheduledTask 'vLab Portal'
 * **Engine**: every action maps to one engine action with validated lab and snapshot names. Destroy and snapshot actions refuse anything that isn't a FlexClone copy, so templates can't be destroyed or rolled back by a user. Rename and split clone are admin-only, checked on the server.
 * **HTTP only**: the portal serves plain HTTP. Beyond a trusted lab network, put it behind a TLS reverse proxy and set `secureCookies: true`. Do the same for Guacamole.
 * **Stored secrets**: the default jumphost RDP password is stored in `config.json`, which is ACL-protected. The Guacamole JSON key works like a master key for lab desktops, so keep `config.json` and `~/guacamole/guacamole.env` private.
+* **Saved logins on Linux**: the vCenter and ONTAP logins in `data/` are not encrypted there (see [Linux (container)](#linux-container)). Treat the host as an admin machine and keep other users off the portal's account.
 
 ## Troubleshooting
 
@@ -374,6 +453,8 @@ Stop-ScheduledTask 'vLab Portal'; Start-ScheduledTask 'vLab Portal'
 | Deleting a volume or snapshot in ONTAP fails with "has one or more clones" or "busy", after a Destroy | ONTAP keeps destroyed volumes in its **recovery queue** for 12 hours, and they still hold their parent. Wait, or as `set -privilege advanced`: `volume recovery-queue show -vserver <svm>`, then `volume recovery-queue purge -vserver <svm> -volume <name>` for the destroyed copy (purged volumes can't be recovered) |
 | Forgot the admin password | another admin can reset it. Otherwise: stop the task, delete `data\portal.db` (users and history are lost; labs and credentials are not), start the task, and use the new `initial-admin-password.txt` |
 
+On Linux the same fixes apply with `./install.sh` in place of `.\install.ps1`, `data/*.cred.xml` for the saved logins, and `journalctl --user -u vlab-portal` for the server log.
+
 Logs: `logs\portal.log` (server), each job's log on **Activity**, and `podman logs guacamole-web` / `podman logs guacd` on the Guacamole host.
 
 ## Known limitations
@@ -389,5 +470,6 @@ Logs: `logs\portal.log` (server), each job's log on **Activity**, and `podman lo
 
 ## Credits
 
-* vLab Portal builds on the design of **vlab** by Sean ([madlabber](https://github.com/madlabber)): FlexClone lab copies, the `lab_*` naming and the catalog files. It contains no vlab code, and the engine is a new implementation.
+* **Author:** Sean Hatfield ([madlabber](https://github.com/madlabber)). vLab Portal builds on the design of his **vlab**: FlexClone lab copies, the `lab_*` naming and the catalog files. It contains no vlab code, and the engine is a new implementation.
+* **Contributor:** Allen ([humbledgeeks](https://github.com/humbledgeeks)).
 * Remote desktop by [Apache Guacamole](https://guacamole.apache.org/).
