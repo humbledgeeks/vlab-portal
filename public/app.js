@@ -110,7 +110,7 @@ function renderChrome(hash) {
   $('#site-name').textContent = site;
   document.title = site;
   $('#who-name').textContent = state.me.user.displayName || state.me.user.username;
-  const links = [['#/', 'Dashboard'], ['#/catalog', 'Catalog'], ...(state.me.user.mayBuild ? [['#/blueprints', 'Blueprints']] : []), ['#/labs', isAdmin() ? 'All labs' : 'My labs'], ['#/jobs', 'Activity']];
+  const links = [['#/', 'Dashboard'], ['#/labs', 'My labs'], ['#/catalog', 'Catalog'], ...(state.me.user.mayBuild ? [['#/blueprints', 'Blueprints']] : []), ['#/jobs', 'Activity']];
   if (isAdmin()) links.push(['#/admin/users', 'Users'], ['#/admin/audit', 'Audit log'], ['#/admin/settings', 'Settings']);
   if (state.me.user.mustChangePassword) links.length = 0;
   $('#nav').replaceChildren(...links.map(([href, label]) => {
@@ -380,7 +380,7 @@ function extensionRequests(labs) {
         h('td', {}, h('div', { class: 'actions' }, h('button', { class: 'btn small primary', onclick: () => decideExtension(l) }, 'Decide…'))))))))) : null;
 }
 
-// admin: Manage menu for a lab copy (All labs and the lab page)
+// admin: Manage menu for a lab copy (My labs and the lab page)
 function labMenu(lab) {
   const sel = h('select', { style: 'width:auto', disabled: !!lab.job || lab.status === 'Provisioning', onchange: () => {
     const action = sel.value; sel.value = '';
@@ -702,7 +702,7 @@ async function viewLabs() {
   if (isAdmin()) usersCache = await api('/api/users');
   const inv = await loadInventory();
   render(
-    pageHead(isAdmin() ? 'All labs' : 'My labs',
+    pageHead('My labs',
       isAdmin() ? 'Every copy and every built lab. Assign an owner to hand a lab to a user.' : `${inv.quota.used} of ${inv.quota.max} lab slot(s) used.`,
       h('a', { class: 'btn primary', href: '#/catalog' }, 'Get another lab')),
     inventoryNotice(inv),

@@ -181,7 +181,7 @@ Run the installer **as the account that runs vlab 1.x**, so it can read vlab's s
 4. Tests the vCenter and ONTAP connections and reports how many lab volumes it sees.
 5. Installs Node.js 24, opens the firewall, and asks for your Windows password to register the boot task.
 
-Existing lab copies appear in the portal as **unassigned**; give them to users under **All labs**. vlab 1.x is not changed and keeps working, so both can run side by side while you switch over.
+Existing lab copies appear in the portal as **unassigned**; give them to users under **My labs**. vlab 1.x is not changed and keeps working, so both can run side by side while you switch over.
 
 ### Greenfield (new site)
 
@@ -299,7 +299,7 @@ To go back: `systemctl --user stop vlab-portal` on Linux, then `Enable-Scheduled
 * **Activity** shows all your jobs and their logs.
 
 **Admins**, in addition:
-* **All labs**: every copy, with an owner drop-down to reassign copies and a **Manage…** menu (also on each copy's page) with **Rename…** and **Split clone to new template…** (see [Rename and split clone](#rename-and-split-clone-admins)).
+* **My labs** (for admins): every copy, with an owner drop-down to reassign copies and a **Manage…** menu (also on each copy's page) with **Rename…** and **Split clone to new template…** (see [Rename and split clone](#rename-and-split-clone-admins)).
 * **Catalog → Manage…** on each template:
 
   | Item | What it does |
@@ -336,7 +336,7 @@ Restoring needs the **SnapRestore** licence (part of ONTAP One).
 
 ## Rename and split clone (admins)
 
-Both are on the **Manage…** menu of a lab copy (**All labs** or the copy's page). Only admins see the menu, and the server refuses both actions for anyone else. Each runs as a job with a live log; the job page links to the result when it finishes.
+Both are on the **Manage…** menu of a lab copy (**My labs** or the copy's page). Only admins see the menu, and the server refuses both actions for anyone else. Each runs as a job with a live log; the job page links to the result when it finishes.
 
 **Rename…** gives a copy a new name everywhere, like vlab 1.x's `rename-vlab.ps1`:
 1. Powers the copy off (it stays off) and unregisters its VMs. Their files stay on the volume.
