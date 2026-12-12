@@ -149,6 +149,11 @@ function when(sqlTime) {
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
   return d.toLocaleString();
 }
+const dayOf = (sqlTime) => new Date(sqlTime.replace(' ', 'T') + 'Z').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+function daysLeft(sqlTime) {
+  const n = Math.ceil((new Date(sqlTime.replace(' ', 'T') + 'Z') - Date.now()) / 86400000);
+  return n <= 0 ? 'today' : n === 1 ? 'within a day' : `in ${n} days`;
+}
 function diagram(template, hasDiagram) {
   return hasDiagram
     ? h('img', { src: `/api/diagram/${encodeURIComponent(template)}`, alt: `${template} topology`, loading: 'lazy' })
@@ -219,7 +224,7 @@ function labButtons(lab, compact) {
   const running = lab.status === 'Started';
   return [
     running ? connectButton(lab, compact, false) : null,
-    !running && lab.status !== 'Incomplete' ? h('button', { class: cls, disabled: busy, onclick: () => labAction(lab, 'start') }, 'Start') : null,
+    !running && lab.status !== 'Incomplete' ? h('button', { class: cls, disabled: busy || lab.expired, title: lab.expired ? 'This lab has expired' : null, onclick: () => labAction(lab, 'start') }, 'Start') : null,
     running ? h('button', { class: cls, disabled: busy, onclick: () => labAction(lab, 'stop') }, 'Shut down') : null,
     running ? h('button', { class: cls + ' danger', disabled: busy, onclick: () => labAction(lab, 'kill') }, 'Power off') : null,
     compact ? h('a', { class: cls, href: `#/labs/${encodeURIComponent(lab.name)}` }, lab.built ? 'Open' : 'Snapshots') : null,
@@ -283,6 +288,7 @@ async function viewDashboard() {
       h('a', { class: 'btn primary', href: '#/catalog' }, 'Browse catalog')),
     inventoryNotice(inv),
     h('div', { class: 'tiles' }, tiles),
+    extensionRequests(inv.labs),
     h('div', { class: 'section' }, h('h2', {}, isAdmin() ? 'All labs' : 'Your labs'),
       inv.labs.length ? labsTable(inv.labs.slice(0, 8), true)
         : h('div', { class: 'card empty' }, h('h2', {}, 'No labs yet'), h('p', {}, 'Pick one from the catalog to get your own copy.'),
@@ -309,7 +315,7 @@ function labsTable(labs, compact) {
     h('thead', {}, h('tr', {}, h('th', {}, 'Lab'), h('th', {}, 'Status'), h('th', {}, 'Gateway'), admin ? h('th', {}, 'Owner') : null, h('th', { class: 'right' }, ''))),
     h('tbody', {}, labs.map((l) => h('tr', {},
       h('td', {}, h('a', { class: 'lab-name', href: `#/labs/${encodeURIComponent(l.name)}` }, l.name), h('div', { class: 'lab-sub' }, l.description || l.template)),
-      h('td', {}, statusPill(l.status, l.job), buildFailedNote(l), l.job ? h('div', {}, h('a', { class: 'lab-sub', href: `#/jobs/${l.job.id}` }, 'view progress')) : null),
+      h('td', {}, statusPill(l.status, l.job), buildFailedNote(l), expiryNote(l), l.job ? h('div', {}, h('a', { class: 'lab-sub', href: `#/jobs/${l.job.id}` }, 'view progress')) : null),
       h('td', { class: 'mono' }, l.gatewayIp || '—'),
       admin ? h('td', {}, compact ? (l.owner ? l.owner.username : h('span', { class: 'muted' }, 'unassigned')) : ownerSelect(l)) : null,
       h('td', {}, h('div', { class: 'actions' }, labButtons(l, true), admin && !compact && !l.built ? labMenu(l) : null)))))));
@@ -317,6 +323,60 @@ function labsTable(labs, compact) {
 
 // a lab whose build stopped part-way can be missing VMs or settings
 const buildFailedNote = (lab) => (lab.buildFailed ? h('div', { class: 'lab-sub' }, 'the build failed; this lab is incomplete') : null);
+
+// users' labs expire: when, and what happens then
+function expiryNote(lab) {
+  if (!lab.expiresAt) return null;
+  const pending = lab.extension.status === 'pending';
+  return h('div', { class: lab.expired ? 'error-text' : 'lab-sub' },
+    !lab.expired ? `expires ${daysLeft(lab.expiresAt)}`
+      : pending ? 'expired' : `expired${lab.deleteAt ? `; will be deleted ${daysLeft(lab.deleteAt)}` : ''}`,
+    pending ? '; more time requested' : lab.extension.status === 'declined' ? '; more time was declined' : null);
+}
+
+function requestExtension(lab) {
+  const reason = h('textarea', { maxlength: 300, placeholder: 'e.g. The customer demo moved to next month' });
+  const d = dialog(`More time for ${lab.name}`, h('div', {},
+    h('label', { class: 'field' }, h('span', {}, 'Why do you need this lab for longer?'), reason),
+    h('p', { class: 'muted' }, 'An administrator decides. The lab is not deleted while your request is waiting.')), [
+    h('button', { class: 'btn', onclick: () => d.close() }, 'Cancel'),
+    h('button', { class: 'btn primary', onclick: async () => {
+      try { await api(`/api/labs/${encodeURIComponent(lab.name)}/extension`, { method: 'POST', body: { reason: reason.value } }); d.close(); toast('Request sent'); route(); }
+      catch (e) { toast(e.message, true); }
+    } }, 'Send request')]);
+  reason.focus();
+}
+
+// admin: approve or decline a request for more time
+function decideExtension(lab) {
+  const days = h('input', { type: 'number', min: 1, max: 365, value: 30 });
+  const send = async (approve) => {
+    try {
+      const r = await api(`/api/labs/${encodeURIComponent(lab.name)}/extension`, { method: 'PUT', body: { approve, days: Number(days.value) } });
+      d.close(); toast(approve ? `${lab.name} now expires ${dayOf(r.expiresAt)}` : 'Request declined'); route();
+    } catch (e) { toast(e.message, true); }
+  };
+  const d = dialog(`More time for ${lab.name}`, h('div', {},
+    h('p', {}, h('b', {}, lab.owner.username), ` asks: ${lab.extension.reason}`),
+    h('p', { class: 'muted' }, lab.expired ? `It expired on ${dayOf(lab.expiresAt)}.` : `It expires on ${dayOf(lab.expiresAt)}.`,
+      lab.expired && lab.deleteAt ? ` If you decline, it is deleted ${daysLeft(lab.deleteAt)}.` : ''),
+    h('label', { class: 'field' }, h('span', {}, 'Extend by (days)'), days)), [
+    h('button', { class: 'btn', onclick: () => d.close() }, 'Cancel'),
+    h('button', { class: 'btn danger', onclick: () => send(false) }, 'Decline'),
+    h('button', { class: 'btn primary', onclick: () => send(true) }, 'Approve')]);
+}
+
+// admin: requests for more time that wait for a decision
+function extensionRequests(labs) {
+  const waiting = isAdmin() ? labs.filter((l) => l.extension.status === 'pending') : [];
+  return waiting.length ? h('div', { class: 'section', style: 'margin-bottom:24px' }, h('h2', {}, 'Requests for more time'),
+    h('div', { class: 'card table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Lab'), h('th', {}, 'User'), h('th', {}, 'Reason'), h('th', {}, ''))),
+      h('tbody', {}, waiting.map((l) => h('tr', {},
+        h('td', {}, h('a', { class: 'lab-name', href: `#/labs/${encodeURIComponent(l.name)}` }, l.name), expiryNote(l)),
+        h('td', {}, l.owner.username), h('td', {}, l.extension.reason),
+        h('td', {}, h('div', { class: 'actions' }, h('button', { class: 'btn small primary', onclick: () => decideExtension(l) }, 'Decide…'))))))))) : null;
+}
 
 // admin: Manage menu for a lab copy (All labs and the lab page)
 function labMenu(lab) {
@@ -383,6 +443,7 @@ function ownerSelect(lab) {
     try {
       await api(`/api/labs/${encodeURIComponent(lab.name)}/owner`, { method: 'PUT', body: { userId: sel.value ? Number(sel.value) : null } });
       toast(`${lab.name} assigned to ${sel.value ? sel.selectedOptions[0].textContent : 'nobody'}`);
+      route();   // its expiry date changes with the owner
     } catch (e) { toast(e.message, true); }
   } }, h('option', { value: '' }, '— unassigned —'),
   (usersCache || []).map((u) => h('option', { value: u.id }, u.username)));
@@ -559,6 +620,7 @@ async function viewLabs() {
       isAdmin() ? 'Every copy and every built lab. Assign an owner to hand a lab to a user.' : `${inv.quota.used} of ${inv.quota.max} lab slot(s) used.`,
       h('a', { class: 'btn primary', href: '#/catalog' }, 'Get another lab')),
     inventoryNotice(inv),
+    extensionRequests(inv.labs),
     inv.labs.length ? labsTable(inv.labs, false)
       : h('div', { class: 'card empty' }, h('h2', {}, 'No labs yet'), h('a', { class: 'btn primary', href: '#/catalog' }, 'Open catalog')));
   every(15000, () => { if (location.hash === '#/labs') softRefresh(viewLabs); });
@@ -577,7 +639,10 @@ async function viewLab(name) {
       h('div', { class: 'card tile' }, h('div', { class: 'label' }, 'Gateway (WAN)'), h('div', { class: 'value mono', style: 'font-size:20px' }, lab.gatewayIp || '—')),
       h('div', { class: 'card tile' }, h('div', { class: 'label' }, 'Virtual machines'), h('div', { class: 'value' }, String(lab.vmCount || 0))),
       h('div', { class: 'card tile' }, h('div', { class: 'label' }, lab.built ? 'Blueprint' : 'Template'), h('div', { class: 'value', style: 'font-size:18px' }, lab.template),
-        isAdmin() ? h('div', { class: 'sub' }, lab.owner ? `owner: ${lab.owner.username}` : 'unassigned') : null)),
+        isAdmin() ? h('div', { class: 'sub' }, lab.owner ? `owner: ${lab.owner.username}` : 'unassigned') : null),
+      lab.expiresAt ? h('div', { class: 'card tile' }, h('div', { class: 'label' }, lab.expired ? 'Expired' : 'Expires'), h('div', { class: 'value', style: 'font-size:18px' }, dayOf(lab.expiresAt)), expiryNote(lab),
+        lab.extension.status !== 'pending' ? (isAdmin() ? null : h('button', { class: 'btn small', style: 'margin-top:8px', onclick: () => requestExtension(lab) }, 'Request more time'))
+          : isAdmin() ? h('button', { class: 'btn small primary', style: 'margin-top:8px', onclick: () => decideExtension(lab) }, 'Decide…') : null) : null),
     vmSection(lab.vms || [], lab.status === 'Provisioning' ? 'The VMs appear once provisioning finishes.' : 'No VMs found.'),
     lab.built ? null : snapshotsSection(lab),
     lab.hasDiagram ? h('div', { class: 'section card', style: 'overflow:hidden' }, h('img', { src: `/api/diagram/${encodeURIComponent(lab.template)}`, alt: 'Lab topology', style: 'width:100%;display:block' })) : null,
@@ -656,7 +721,7 @@ function jobsTable(jobs, emptyText) {
       h('td', {}, jobLabel(j.action)),
       h('td', { class: 'mono' }, j.target),
       h('td', {}, jobPill(j.status)),
-      isAdmin() ? h('td', {}, j.username || '') : null,
+      isAdmin() ? h('td', {}, j.username || 'portal') : null,
       h('td', { class: 'muted' }, when(j.created_at)))))));
 }
 

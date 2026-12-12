@@ -12,6 +12,7 @@ const vlab = require('./lib/vlab');
 const jobs = require('./lib/jobs');
 const builds = require('./lib/builds');
 const guac = require('./lib/guac');
+const expiry = require('./lib/expiry');
 
 // ---- first start: create an admin with a one-time password ------------------------------
 if (!db.prepare('SELECT COUNT(*) n FROM users').get().n) {
@@ -147,6 +148,8 @@ app.get('/api/inventory', auth.requireUser, (req, res) => {
       owner: owner ? { id: owner.id, username: owner.username } : null,
       job: activeJobs.get(r.name) || null,
       snapshots: i && !r.built ? snapshotsOf(i) : [],
+      expiresAt: r.expires_at, expired: expiry.isExpired(r.name), deleteAt: expiry.deleteAt(r.name),
+      extension: { status: r.extension_status, reason: r.extension_reason },
     };
   });
 
@@ -180,6 +183,7 @@ app.post('/api/catalog/:template/provision', auth.requireUser, (req, res) => {
   if (over) return res.status(409).json({ error: over });
   const name = vlab.nextInstanceName(t);
   db.prepare('INSERT INTO labs (name, template, owner_id) VALUES (?,?,?)').run(name, t, req.user.id);
+  expiry.updateClocks();
   try {
     const id = jobs.enqueue(req.user.id, 'provision', name, { lab: name, template: t });
     audit(req, 'lab.provision', name, { template: t, job: id });
@@ -197,11 +201,44 @@ app.post('/api/labs/:name/:action', auth.requireUser, (req, res, next) => {
   // a built lab can be destroyed even when little of it exists (its build failed early)
   const destroyBuilt = action === 'destroy' && !!labRow(name).built;
   if (!destroyBuilt && !vlab.findLab(name)) return res.status(409).json({ error: 'This lab is not ready yet.' });
+  if (action === 'start' && expiry.isExpired(name)) return res.status(409).json({ error: 'This lab has expired. It can be started again once an extension is approved.' });
   try {
     const id = jobs.enqueue(req.user.id, destroyBuilt ? 'destroy-built' : action, name, { lab: name });
     audit(req, `lab.${action}`, name, { job: id });
     res.json({ ok: true, jobId: id });
   } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+});
+
+// ---- more time for a lab that expires: the owner asks, an admin decides -------------------
+const beingDeleted = (name) => !!db.prepare(`SELECT 1 FROM jobs WHERE target = ? AND action IN ('destroy','destroy-built') AND status IN ('queued','running')`).get(name);
+
+app.post('/api/labs/:name/extension', auth.requireUser, (req, res) => {
+  const { name } = req.params;
+  const row = vlab.isLabName(name) && canUseLab(req, name);
+  if (!row) return res.status(404).json({ error: 'No such lab.' });
+  if (!row.expires_at) return res.status(409).json({ error: 'This lab does not expire.' });
+  if (row.extension_status === 'pending') return res.status(409).json({ error: 'An extension has already been requested for this lab.' });
+  if (beingDeleted(name)) return res.status(409).json({ error: 'This lab is being deleted.' });
+  const reason = String((req.body || {}).reason || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 300);
+  if (!reason) return res.status(400).json({ error: 'Say why you need the lab for longer.' });
+  db.prepare(`UPDATE labs SET extension_status = 'pending', extension_reason = ? WHERE name = ?`).run(reason, name);
+  audit(req, 'lab.extension-request', name, { reason });
+  res.json({ ok: true });
+});
+
+app.put('/api/labs/:name/extension', auth.requireUser, auth.requireAdmin, (req, res) => {
+  const { name } = req.params;
+  const { approve, days } = req.body || {};
+  const row = labRow(name);
+  if (!row) return res.status(404).json({ error: 'No such lab.' });
+  if (row.extension_status !== 'pending') return res.status(409).json({ error: 'No extension is requested for this lab.' });
+  if (typeof approve !== 'boolean') return res.status(400).json({ error: 'Approve or decline the request.' });
+  if (approve && !(Number.isInteger(days) && days >= 1 && days <= 365)) return res.status(400).json({ error: 'Extend a lab by 1 to 365 days.' });
+  if (approve && beingDeleted(name)) return res.status(409).json({ error: 'This lab is being deleted.' });
+  if (approve) expiry.extend(name, days);
+  else db.prepare(`UPDATE labs SET extension_status = 'declined' WHERE name = ?`).run(name);
+  audit(req, approve ? 'lab.extension-approve' : 'lab.extension-decline', name, { reason: row.extension_reason, ...(approve ? { days } : {}) });
+  res.json({ ok: true, expiresAt: labRow(name).expires_at });
 });
 
 app.get('/api/labs/:name/connect', auth.requireUser, (req, res) => {
@@ -284,12 +321,15 @@ app.delete('/api/labs/:name/snapshots/:snap', auth.requireUser, (req, res) => {
 });
 
 // ---- jobs --------------------------------------------------------------------------------
+// a user's own jobs, and what the portal itself did to their labs (expired labs)
+const OWN_JOBS = '(j.user_id = ? OR (j.user_id IS NULL AND j.target IN (SELECT name FROM labs WHERE owner_id = ?)))';
+
 app.get('/api/jobs', auth.requireUser, (req, res) => {
   const limit = Math.min(parseInt(req.query.limit, 10) || 50, 200);
   const target = typeof req.query.target === 'string' ? req.query.target : null;
   const hours = Math.min(parseInt(req.query.hours, 10) || 0, 24 * 365);
   const where = []; const args = [];
-  if (!isAdmin(req)) { where.push('j.user_id = ?'); args.push(req.user.id); }
+  if (!isAdmin(req)) { where.push(OWN_JOBS); args.push(req.user.id, req.user.id); }
   if (target) { where.push('j.target = ?'); args.push(target); }
   // ?hours=N: jobs from the last N hours, plus any still queued or running
   if (hours) { where.push(`(j.created_at >= datetime('now', ?) OR j.status IN ('queued','running'))`); args.push(`-${hours} hours`); }
@@ -300,8 +340,9 @@ app.get('/api/jobs', auth.requireUser, (req, res) => {
 });
 
 app.get('/api/jobs/:id', auth.requireUser, (req, res) => {
-  const j = db.prepare(`SELECT j.*, u.username FROM jobs j LEFT JOIN users u ON u.id = j.user_id WHERE j.id = ?`).get(parseInt(req.params.id, 10) || 0);
-  if (!j || (!isAdmin(req) && j.user_id !== req.user.id)) return res.status(404).json({ error: 'No such job.' });
+  const j = db.prepare(`SELECT j.*, u.username FROM jobs j LEFT JOIN users u ON u.id = j.user_id WHERE j.id = ? ${isAdmin(req) ? '' : `AND ${OWN_JOBS}`}`)
+    .get(parseInt(req.params.id, 10) || 0, ...(isAdmin(req) ? [] : [req.user.id, req.user.id]));
+  if (!j) return res.status(404).json({ error: 'No such job.' });
   // rename / split: the job page links to the lab or template it produced
   try { const p = JSON.parse(j.args || '{}'); if (p.newName) j.newName = p.newName; } catch { /* old job */ }
   if (j.action === 'lab-build' && isAdmin(req)) j.log += builds.fullLog(j);   // others see the progress only
@@ -345,6 +386,7 @@ app.post('/api/builds', auth.requireUser, (req, res) => {
   const lab = vlab.nextBuildName(blueprint, req.user.username);
   const build = crypto.randomBytes(4).toString('hex');
   db.prepare('INSERT INTO labs (name, template, owner_id, built) VALUES (?,?,?,1)').run(lab, blueprint, req.user.id);
+  expiry.updateClocks();
   const id = jobs.enqueue(req.user.id, 'lab-build', lab, { blueprint, lab, build });
   audit(req, 'lab.build', lab, { blueprint, job: id });
   res.json({ ok: true, name: lab, jobId: id });
@@ -448,6 +490,7 @@ app.patch('/api/users/:id', auth.requireUser, auth.requireAdmin, (req, res) => {
   };
   db.prepare('UPDATE users SET display_name=?, role=?, max_labs=?, may_build=?, disabled=? WHERE id=?')
     .run(next.display_name, next.role, next.max_labs, next.may_build, next.disabled, id);
+  expiry.updateClocks();   // the role may have changed
   if (next.disabled) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
   audit(req, 'user.update', u.username, next);
   res.json({ ok: true });
@@ -491,6 +534,7 @@ app.delete('/api/users/:id', auth.requireUser, auth.requireAdmin, (req, res) => 
   const u = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   if (!u) return res.status(404).json({ error: 'No such user.' });
   db.prepare('DELETE FROM users WHERE id = ?').run(id);   // their labs fall back to the admin pool
+  expiry.updateClocks();
   audit(req, 'user.delete', u.username);
   res.json({ ok: true });
 });
@@ -501,7 +545,10 @@ app.put('/api/labs/:name/owner', auth.requireUser, auth.requireAdmin, (req, res)
   const uid = req.body && req.body.userId ? parseInt(req.body.userId, 10) : null;
   const target = uid ? db.prepare('SELECT username FROM users WHERE id = ?').get(uid) : null;
   if (uid && !target) return res.status(404).json({ error: 'No such user.' });
-  db.prepare('UPDATE labs SET owner_id = ? WHERE name = ?').run(uid, name);
+  if (uid !== labRow(name).owner_id) {
+    db.prepare('UPDATE labs SET owner_id = ? WHERE name = ?').run(uid, name);
+    expiry.restartClock(name);
+  }
   audit(req, 'lab.assign', name, { owner: target ? target.username : null });
   res.json({ ok: true });
 });
@@ -575,5 +622,7 @@ jobs.setOnFinished((job, ok) => {
   }
   vlab.runInventory();
 });
+vlab.setOnUpdated(expiry.sweep);
+expiry.updateClocks();   // labs from before there were expiry dates get 30 days from now
 vlab.startPolling();
 app.listen(config.port, () => console.log(`[portal] listening on http://0.0.0.0:${config.port} (vCenter ${config.vcenter.server}, ONTAP ${config.ontap.cluster}/${config.ontap.svm})`));
