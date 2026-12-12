@@ -1,6 +1,7 @@
 node_modules/
 runtime/
 data/
+builds/
 logs/
 config.json
 catalog/*

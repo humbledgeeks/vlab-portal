@@ -130,7 +130,7 @@ function statusPill(status, job) {
   const [cls, label] = map[status] || ['warn', status || 'Unknown'];
   return h('span', { class: 'pill ' + cls }, label);
 }
-const JOB_LABELS = { provision: 'Provisioning', start: 'Starting', stop: 'Shutting down', kill: 'Powering off', destroy: 'Destroying',
+const JOB_LABELS = { 'lab-build': 'Building', provision: 'Provisioning', start: 'Starting', stop: 'Shutting down', kill: 'Powering off', destroy: 'Destroying',
   'lab-snapshot': 'Taking snapshot', 'lab-restore': 'Restoring', 'lab-snapdelete': 'Deleting snapshot',
   'lab-rename': 'Renaming', 'lab-split': 'Split cloning',
   'template-enable': 'Enabling', 'template-disable': 'Disabling', 'template-master': 'Snapshotting template' };
@@ -633,7 +633,8 @@ async function viewJob(id) {
       `Job #${j.id}${j.username ? ` by ${j.username}` : ''} · started ${when(j.started_at || j.created_at)}`,
       jobPill(j.status), templates.has(j.target)
         ? h('a', { class: 'btn', href: `#/catalog/${encodeURIComponent(j.target)}` }, 'Open template')
-        : h('a', { class: 'btn', href: `#/labs/${encodeURIComponent(j.target)}` }, 'Open lab'),
+        : j.action === 'lab-build' ? null   // no page for it until it is built
+          : h('a', { class: 'btn', href: `#/labs/${encodeURIComponent(j.target)}` }, 'Open lab'),
       // a finished rename / split links to what it produced
       j.status === 'succeeded' && j.newName ? h('a', { class: 'btn primary', href: j.action === 'lab-split'
         ? `#/catalog/${encodeURIComponent(j.newName)}` : `#/labs/${encodeURIComponent(j.newName)}` },

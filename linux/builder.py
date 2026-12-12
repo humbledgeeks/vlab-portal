@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Runs LabBuilder builds for the portal, on the host. The portal's container has no access to LabBuilder.
+
+The portal leaves one request at a time in data/build-requests/<build id>.json:
+    {"blueprint": "lab_template", "lab": "lab_b1001_allen_template"}
+A systemd path unit (set up by install.sh --labbuilder-vars) then starts this script. It checks the
+request, runs LabBuilder's "make prep", "make build" and "make post", and writes to builds/<build id>/:
+    status.json    state, current step and result
+    progress.log   steps and play names only; safe to show to the lab's owner
+    full.log       all Ansible output. It can contain passwords: the portal shows it to admins only
+builds/ is mounted read-only in the container, and nothing in a request is trusted: the container must
+not be able to run or overwrite anything on the host beyond building an existing blueprint.
+
+To stop a running build:  systemctl --user stop vlab-portal-builder
+"""
+import base64
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+REQUESTS = ROOT / "data" / "build-requests"
+BUILDS = ROOT / "builds"
+LABBUILDER = Path(os.environ.get("LABBUILDER_DIR", Path.home() / "LabBuilder")).resolve()
+LAB_NAME = re.compile(r"lab_[A-Za-z0-9][A-Za-z0-9_.-]{0,60}")
+BUILD_ID = re.compile(r"\d+-[0-9a-f]{8}")   # the portal's job id and a random part
+STEPS = ("prep", "build", "post")
+
+
+class BuildError(Exception):
+    """A problem to show to the user as it is."""
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def write_json(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+
+
+class Build:
+    def __init__(self, build_id):
+        self.dir = BUILDS / build_id
+        self.dir.mkdir()
+        self.status = {"state": "running", "step": "check", "startedAt": now()}
+        self.save()
+
+    def save(self, **changes):
+        self.status.update(changes)
+        write_json(self.dir / "status.json", self.status)
+
+    def progress(self, text):
+        with open(self.dir / "progress.log", "a") as f:
+            f.write(f"[{now()}] {text}\n")
+
+    def finish(self, state, text):
+        self.progress(text)
+        self.save(state=state, finishedAt=now())
+
+
+def read_request(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd) as f:
+        try:
+            req = json.loads(f.read(4096))
+            blueprint, lab = req["blueprint"], req["lab"]
+        except (ValueError, KeyError, TypeError):
+            raise BuildError("The build request is not valid.")
+    for name in (blueprint, lab):
+        if not isinstance(name, str) or not LAB_NAME.fullmatch(name):
+            raise BuildError("The build request has an invalid lab or blueprint name.")
+    return blueprint, lab
+
+
+def find_blueprint(name):
+    for folder in ("inventories", "inventories/priv"):   # the order LabBuilder's Makefile uses
+        path = LABBUILDER / folder / f"{name}.yml"
+        if path.is_file():
+            return path
+    raise BuildError(f"LabBuilder has no blueprint named {name}.")
+
+
+def environment():
+    # as in an activated venv: some LabBuilder tasks run "python3" from PATH
+    return {**os.environ, "PATH": f"{LABBUILDER}/.venv/bin:{os.environ['PATH']}",
+            "ANSIBLE_NOCOLOR": "1", "ANSIBLE_FORCE_COLOR": "0"}
+
+
+def check_names(blueprint, lab):
+    """Refuses a blueprint whose datastore, VMs or networks would not be named after this lab."""
+    r = subprocess.run(
+        [f"{LABBUILDER}/.venv/bin/ansible-playbook", str(ROOT / "linux" / "check-names.yml"), "-i", str(blueprint),
+         "-e", json.dumps({"lab_name": lab, "labbuilder": str(LABBUILDER)})],
+        cwd=LABBUILDER, env=environment(), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    found = re.search(r"NAMES=([A-Za-z0-9+/=]+)", r.stdout)
+    if r.returncode or not found:
+        raise BuildError("The blueprint could not be read. Check it with: make graph " + blueprint.stem)
+    names = json.loads(base64.b64decode(found.group(1)))
+    fixed = [n for n in names["networks"] if n != lab and not n.startswith(lab + "_")]
+    if names["datastore"] != lab:
+        fixed.append(names["datastore"] or "(no datastore)")
+    if names["prefix"] != lab + "_":
+        fixed.append(f"VM name prefix '{names['prefix']}'")
+    if fixed:
+        raise BuildError(f"{blueprint.stem} has fixed names, so it can't be built as {lab}: {', '.join(fixed)}")
+
+
+def run_step(build, step, blueprint, lab):
+    build.save(step=step)
+    build.progress(f"{step}: started")
+    play = None
+    with open(build.dir / "full.log", "a") as log:
+        log.write(f"\n===== make {step} {blueprint}  ({lab})  {now()}\n")
+        log.flush()
+        # both names match LAB_NAME, so they are safe in the shell line make runs
+        p = subprocess.Popen(["make", "--no-print-directory", step, blueprint, f"args=-e lab_name={lab}"],
+                             cwd=LABBUILDER, env=environment(), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        for line in p.stdout:
+            log.write(line)
+            log.flush()
+            # a play counts once it has a task: plays without hosts in this blueprint are skipped
+            if line.startswith("PLAY ["):
+                play = line[6:].rsplit("]", 1)[0]
+            elif line.startswith("TASK [") and play:
+                build.progress(f"{step}: {play}")
+                play = None
+        code = p.wait()
+    if code:
+        raise BuildError(f"{step}: failed (exit code {code}). An admin can see the full log.")
+
+
+def handle(path):
+    build = Build(path.stem)
+
+    def stopped(*_):
+        build.finish("failed", "The build was stopped. Parts of the lab may exist.")
+        sys.exit(0)   # systemd ends LabBuilder's own processes
+    signal.signal(signal.SIGTERM, stopped)
+    try:
+        blueprint, lab = read_request(path)
+        path.unlink()
+        build.progress(f"Building {lab} from {blueprint}")
+        check_names(find_blueprint(blueprint), lab)
+        for step in STEPS:
+            run_step(build, step, blueprint, lab)
+        build.finish("succeeded", f"{lab} is built.")
+    except BuildError as e:
+        build.finish("failed", str(e))
+    except Exception as e:   # never leave the portal waiting for a build that has ended
+        build.finish("failed", f"The build runner failed: {type(e).__name__}. See journalctl --user -u vlab-portal-builder")
+        raise
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def main():
+    os.umask(0o077)
+    REQUESTS.mkdir(parents=True, exist_ok=True)
+    BUILDS.mkdir(exist_ok=True)
+    write_json(BUILDS / "runner.json", {"labbuilder": str(LABBUILDER)})   # tells the portal builds are available
+    # builds cut off by a host restart or a crash
+    for f in BUILDS.glob("*/status.json"):
+        status = json.loads(f.read_text())
+        if status["state"] == "running":
+            with open(f.parent / "progress.log", "a") as log:
+                log.write(f"[{now()}] The build was interrupted. Parts of the lab may exist.\n")
+            write_json(f, {**status, "state": "failed", "finishedAt": now()})
+    while True:
+        path = next(REQUESTS.glob("*.json"), None)
+        if not path:
+            break
+        if BUILD_ID.fullmatch(path.stem) and not (BUILDS / path.stem).exists():
+            handle(path)
+        else:
+            path.unlink()   # not one of the portal's, or already built
+
+
+if __name__ == "__main__":
+    main()

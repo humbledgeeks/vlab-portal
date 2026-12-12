@@ -10,7 +10,8 @@
 #     PowerShell can't encrypt them on Linux as it does on Windows.
 #   * finds Guacamole on this host (guacamole/install-guacamole.sh) for the Connect button
 #   * installs and starts the vlab-portal service. With --labbuilder-vars it also sets up
-#     linux/diagrams.sh, which gives templates that have no diagram one from LabBuilder
+#     linux/diagrams.sh, which gives templates that have no diagram one from LabBuilder, and
+#     linux/builder.py, which runs LabBuilder builds for the portal
 #
 # Run as the account that will own the portal, not root:
 #   ./install.sh [--port 8090] [--labbuilder-vars ~/LabBuilder/vars/main.yml] [--guacamole-url URL] [--guacamole-key KEY]
@@ -53,8 +54,8 @@ step 'Checking prerequisites'
 command -v podman >/dev/null 2>&1 || die 'podman is not installed:  sudo dnf install -y podman'
 [[ "$ROOT" != *[[:space:]]* ]] || die "Install the portal in a path without spaces (now: $ROOT)."
 [[ -z "$LB_VARS" || -r "$LB_VARS" ]] || die "Can't read the LabBuilder vars file: $LB_VARS"
-mkdir -p "$ROOT/data" "$ROOT/catalog" "$ROOT/logs"
-chmod 700 "$ROOT/data"
+mkdir -p "$ROOT/data/build-requests" "$ROOT/catalog" "$ROOT/logs" "$ROOT/builds"
+chmod 700 "$ROOT/data" "$ROOT/builds"
 [[ -f "$ROOT/config.json" ]] || ( umask 077; : > "$ROOT/config.json" )
 chmod 600 "$ROOT/config.json"
 info "Portal folder : $ROOT"
@@ -168,6 +169,7 @@ PublishPort=$PORT:$PORT
 Volume=$ROOT/config.json:/portal/config.json:z
 Volume=$ROOT/data:/portal/data:z
 Volume=$ROOT/catalog:/portal/catalog:z
+Volume=$ROOT/builds:/portal/builds:ro,z
 [Service]
 Restart=always
 [Install]
@@ -196,7 +198,37 @@ ExecStart=/bin/bash -lc $ROOT/linux/diagrams.sh
 UNIT
     info "Missing diagrams come from LabBuilder ($LB_DIR)."
   fi
+  if [[ -n "$LB_DIR" && -x "$LB_DIR/.venv/bin/ansible-playbook" ]]; then
+    U="$HOME/.config/systemd/user"; mkdir -p "$U"
+    cat > "$U/vlab-portal-builder.path" <<UNIT
+[Unit]
+Description=vLab Portal: a LabBuilder build was requested
+[Path]
+PathExistsGlob=$ROOT/data/build-requests/*.json
+[Install]
+WantedBy=default.target
+UNIT
+    # also runs once at boot, to mark a build that a host restart cut off
+    cat > "$U/vlab-portal-builder.service" <<UNIT
+[Unit]
+Description=vLab Portal: LabBuilder build runner
+[Service]
+Type=oneshot
+Environment="LABBUILDER_DIR=$LB_DIR"
+ExecStart=/usr/bin/python3 $ROOT/linux/builder.py
+Restart=on-failure
+RestartSec=10
+[Install]
+WantedBy=default.target
+UNIT
+    info "Labs can be built with LabBuilder ($LB_DIR)."
+  fi
   systemctl --user daemon-reload
+  if [[ -f "$HOME/.config/systemd/user/vlab-portal-builder.path" ]]; then
+    systemctl --user enable -q vlab-portal-builder.service
+    systemctl --user enable -q --now vlab-portal-builder.path
+    systemctl --user start --no-block vlab-portal-builder.service
+  fi
   [[ ! -f "$HOME/.config/systemd/user/vlab-portal-diagrams.path" ]] || systemctl --user enable -q --now vlab-portal-diagrams.path
   # the path unit runs only when the list changes; one run now covers a list from before this install
   [[ ! -f "$HOME/.config/systemd/user/vlab-portal-diagrams.path" ]] || systemctl --user start --no-block vlab-portal-diagrams.service || true

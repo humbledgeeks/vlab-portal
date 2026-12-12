@@ -10,6 +10,7 @@ const { db, audit, getSetting, setSetting } = require('./lib/db');
 const auth = require('./lib/auth');
 const vlab = require('./lib/vlab');
 const jobs = require('./lib/jobs');
+const builds = require('./lib/builds');
 const guac = require('./lib/guac');
 
 // ---- first start: create an admin with a one-time password ------------------------------
@@ -295,8 +296,21 @@ app.get('/api/jobs/:id', auth.requireUser, (req, res) => {
   if (!j || (!isAdmin(req) && j.user_id !== req.user.id)) return res.status(404).json({ error: 'No such job.' });
   // rename / split: the job page links to the lab or template it produced
   try { const p = JSON.parse(j.args || '{}'); if (p.newName) j.newName = p.newName; } catch { /* old job */ }
+  if (j.action === 'lab-build' && isAdmin(req)) j.log += builds.fullLog(j);   // others see the progress only
   delete j.args;
   res.json(j);
+});
+
+// ---- admin: build a LabBuilder blueprint ---------------------------------------------------
+app.post('/api/builds', auth.requireUser, auth.requireAdmin, (req, res) => {
+  const { blueprint } = req.body || {};
+  if (!builds.available()) return res.status(503).json({ error: 'LabBuilder is not set up for this portal.' });
+  if (!vlab.isLabName(blueprint)) return res.status(400).json({ error: 'Choose a blueprint.' });
+  const lab = vlab.nextBuildName(blueprint, req.user.username);
+  const build = crypto.randomBytes(4).toString('hex');
+  const id = jobs.enqueue(req.user.id, 'lab-build', lab, { blueprint, lab, build });
+  audit(req, 'lab.build', lab, { blueprint, job: id });
+  res.json({ ok: true, name: lab, jobId: id });
 });
 
 // ---- admin: portal settings ----------------------------------------------------------------
