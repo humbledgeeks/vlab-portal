@@ -181,7 +181,7 @@ def publish_blueprints():
             except subprocess.TimeoutExpired:
                 print(f"{name}: drawing the diagram took too long", file=sys.stderr)
         if src.is_file() and (not dst.exists() or dst.stat().st_mtime < src.stat().st_mtime):
-            shutil.copy2(src, dst)
+            shutil.copyfile(src, dst)   # not copy2: the container can't read a file with the original's SELinux label
     return blueprints != list(known.values())
 
 
