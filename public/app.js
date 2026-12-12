@@ -585,20 +585,21 @@ async function viewComposer(name) {
     total();
   };
   const adds = h('div', { class: 'toolbar' });
-  const nameInput = h('input', { type: 'text', value: spec.name, maxlength: 28, disabled: !!name, spellcheck: 'false', autocomplete: 'off', oninput: () => { spec.name = nameInput.value.trim(); } });
+  const nameInput = h('input', { type: 'text', value: spec.name, maxlength: 28, spellcheck: 'false', autocomplete: 'off', oninput: () => { spec.name = nameInput.value.trim(); } });
   const save = h('button', { class: 'btn primary', onclick: async () => {
     problem.textContent = ''; save.disabled = true; save.textContent = 'Saving…';
     try {
-      await api('/api/custom-blueprints', { method: 'POST', body: { spec, replace: !!name } });
+      await api('/api/custom-blueprints', { method: 'POST', body: { spec, replace: name || null } });
       toast(`Saved ${spec.name}`); go('#/blueprints');
     } catch (e) { problem.textContent = e.message; save.disabled = false; save.textContent = 'Save'; }
   } }, 'Save');
   draw();
   render(
     pageHead(name ? `Edit ${name}` : 'New custom lab', 'It is saved as a blueprint that only admins see, until you grant it to a user.'
-      + (name ? ' Labs already built from it do not change.' : '')),
+      + (name ? ' Labs already built from it do not change. If you rename it, the users you granted it to keep it.' : '')),
     h('div', { class: 'card pad' },
-      h('label', { class: 'field', style: 'max-width:340px' }, h('span', {}, 'Name'), nameInput),
+      h('label', { class: 'field', style: 'max-width:340px' }, h('span', {}, 'Blueprint name'), nameInput,
+        h('span', { class: 'muted' }, 'lab_ and up to 24 small letters, digits or underscores')),
       h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: spec.net2, onchange: (e) => { spec.net2 = e.target.checked; draw(); } }), 'Add a second network (192.168.10.0/24)')),
     h('div', { class: 'section card table-wrap' }, h('table', { class: 'composer' }, h('thead', {}, h('tr', {}, ['Object', 'Name', 'Version', 'Memory (GB)', 'CPUs', 'Disk (GB)', 'Options', ''].map((x) => h('th', {}, x)))), rows)),
     h('div', { class: 'section' }, h('h2', {}, 'Add an object'), adds, sum, problem,

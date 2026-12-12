@@ -11,8 +11,9 @@ request, runs LabBuilder's "make prep", "make build" and "make post", and writes
 
 "builder.py --blueprints" is a service of its own, so that it doesn't wait for a build. It publishes the list of
 blueprints (builds/blueprints.json) whenever they change, and saves or removes the custom blueprints that admins put
-together in the portal (linux/composer.py), in LabBuilder's inventories/priv/:
-    data/blueprint-requests/<id>.json    {"action": "save", "spec": {...}, "replace": false} or {"action": "delete", "name": "lab_x"}
+together in the portal (linux/composer.py), in LabBuilder's inventories/:
+    data/blueprint-requests/<id>.json    {"action": "save", "spec": {...}, "replace": null or the name of the one to change}
+                                         or {"action": "delete", "name": "lab_x"}
     builds/blueprint-results/<id>.json   {"ok": true} or {"error": "..."}
 
 builds/ is mounted read-only in the container, and nothing in a request is trusted: the container must
@@ -237,43 +238,59 @@ def publish_diagrams(names):
             shutil.copyfile(src, dst)   # not copy2: the container can't read a file with the original's SELinux label
 
 
-def custom_path(name):
-    return LABBUILDER / "inventories" / "priv" / f"{name}.yml"
-
-
 def custom_spec(path):
     """The spec of a blueprint made in the portal; None for LabBuilder's own and the ones made by hand."""
-    return composer.read_spec(path) if path == custom_path(path.stem) and not path.is_symlink() else None
+    return None if path.is_symlink() else composer.read_spec(path)
+
+
+def custom_path(name):
+    """Where the custom blueprint of this name is, or None. Earlier versions of the portal saved them in inventories/priv/."""
+    try:
+        path = find_blueprint(name)
+    except BuildError:
+        return None
+    return path if custom_spec(path) is not None else None
+
+
+def name_taken(name):
+    """Whether LabBuilder has something of this name. Git also knows the blueprints left out of this checkout."""
+    files = [LABBUILDER / f for f in (f"inventories/{name}.yml", f"inventories/priv/{name}.yml", f"diagrams/{name}.png", f"diagrams/{name}.drawio")]
+    return any(p.exists() or p.is_symlink() for p in files) or bool(subprocess.run(
+        ["git", "ls-files", "--", f"inventories/{name}.yml"], cwd=LABBUILDER, stdin=subprocess.DEVNULL, capture_output=True).stdout)
 
 
 def change_blueprint(req):
-    """Saves or removes a custom blueprint. Never touches any other."""
+    """Saves, renames or removes a custom blueprint. Never touches any other."""
     if not isinstance(req, dict) or req.get("action") not in ("save", "delete"):
         raise composer.SpecError("The request is not valid.")
     saving = req["action"] == "save"
     spec = composer.validate(req.get("spec"), composer.options(LABBUILDER)) if saving else None
-    name = spec["name"] if saving else req.get("name")
-    if not isinstance(name, str) or not composer.NAME.fullmatch(name):
-        raise composer.SpecError("The blueprint name is not valid.")
-    path = custom_path(name)
-    pictures = [LABBUILDER / "diagrams" / f"{name}.{ext}" for ext in ("png", "drawio")]
-    exists = custom_spec(path) is not None
-    if exists:
-        if saving and req.get("replace") is not True:
-            raise composer.SpecError(f"There already is a custom lab named {name}.")
-    elif not saving or req.get("replace") is True:
-        raise composer.SpecError(f"There is no custom lab named {name}.")
-    elif any(p.exists() or p.is_symlink() for p in (path, LABBUILDER / "inventories" / f"{name}.yml", *pictures)):
-        raise composer.SpecError(f"LabBuilder already uses the name {name}. Pick another one.")
+    old = req.get("replace") if saving else req.get("name")   # the custom blueprint to change; None for a new one
+    old_path = None
+    if old is not None or not saving:
+        if not isinstance(old, str) or not composer.NAME.fullmatch(old):
+            raise composer.SpecError("The blueprint name is not valid.")
+        old_path = custom_path(old)
+        if not old_path:
+            raise composer.SpecError(f"There is no custom lab named {old}.")
+    path = None
     if saving:
-        path.parent.mkdir(exist_ok=True)
+        name = spec["name"]
+        if name != old:
+            if custom_path(name):
+                raise composer.SpecError(f"There already is a custom lab named {name}.")
+            if name_taken(name):
+                raise composer.SpecError(f"LabBuilder already uses the name {name}. Pick another one.")
+        path = LABBUILDER / "inventories" / f"{name}.yml"
         tmp = path.with_suffix(".tmp")
         tmp.write_text(composer.text(spec))
         tmp.replace(path)
-    else:
-        path.unlink()
-    for p in (*pictures, BUILDS / "diagrams" / f"{name}.png"):   # the old pictures; a new one is drawn next
-        p.unlink(missing_ok=True)
+    if old_path:
+        if old_path != path:
+            old_path.unlink()
+        # the old pictures; a new one is drawn next
+        for p in (LABBUILDER / "diagrams" / f"{old}.png", LABBUILDER / "diagrams" / f"{old}.drawio", BUILDS / "diagrams" / f"{old}.png"):
+            p.unlink(missing_ok=True)
 
 
 def blueprint_requests(inbox):

@@ -386,23 +386,32 @@ app.get('/api/composer', auth.requireUser, auth.requireAdmin, (req, res) => {
   res.json(options);
 });
 const changing = new Set();   // blueprints being saved or deleted: not to be built meanwhile
-async function changeBlueprint(req, res, name, request, action) {
+// name: the blueprint to change, or the new one's name; newName: what it is called afterwards
+async function changeBlueprint(req, res, name, request, action, newName = name) {
   if (!builds.composerOptions()) return res.status(503).json({ error: 'LabBuilder is not set up for custom labs on this portal.' });
   if (builds.building(name)) return res.status(409).json({ error: `A lab is being built from ${name}. Try again when it's done.` });
-  if (changing.has(name)) return res.status(409).json({ error: `${name} is already being changed.` });
-  changing.add(name);
+  const names = [...new Set([name, newName])];
+  const busy = names.find((n) => changing.has(n));
+  if (busy) return res.status(409).json({ error: `${busy} is already being changed.` });
+  names.forEach((n) => changing.add(n));
   let r;
-  try { r = await builds.changeBlueprint(request); } finally { changing.delete(name); }
+  try { r = await builds.changeBlueprint(request); } finally { names.forEach((n) => changing.delete(n)); }
   if (r.error) return res.status(409).json({ error: r.error });
   // a new blueprint must be granted, also when an earlier one had the same name
-  if (!request.replace) db.prepare('DELETE FROM blueprint_grants WHERE blueprint = ?').run(name);
-  audit(req, action, name, {});
+  if (!request.replace || newName !== name) db.prepare('DELETE FROM blueprint_grants WHERE blueprint = ?').run(newName);
+  if (newName !== name) {   // its grants, and the labs built from it, go along
+    db.prepare('UPDATE blueprint_grants SET blueprint = ? WHERE blueprint = ?').run(newName, name);
+    db.prepare('UPDATE labs SET template = ? WHERE template = ? AND built = 1').run(newName, name);
+  }
+  audit(req, action, name, newName !== name ? { newName } : {});
   res.json({ ok: true });
 }
 app.post('/api/custom-blueprints', auth.requireUser, auth.requireAdmin, (req, res) => {
   const { spec, replace } = req.body || {};
   const name = spec && typeof spec.name === 'string' ? spec.name : '';
-  return changeBlueprint(req, res, name, { action: 'save', spec, replace: replace === true }, replace === true ? 'blueprint.edit' : 'blueprint.create');
+  const old = typeof replace === 'string' ? replace : null;
+  return changeBlueprint(req, res, old ?? name, { action: 'save', spec, replace: old },
+    old === null ? 'blueprint.create' : old === name ? 'blueprint.edit' : 'blueprint.rename', name);
 });
 app.delete('/api/custom-blueprints/:name', auth.requireUser, auth.requireAdmin, (req, res) =>
   changeBlueprint(req, res, req.params.name, { action: 'delete', name: req.params.name }, 'blueprint.delete'));

@@ -430,7 +430,9 @@ Blueprints whose name ends in `_stage2` are not listed: LabBuilder runs those in
 | vCenter | 1 | the vCenter OVAs in `files/` |
 | ONTAP simulator (single node) | 4 | the simulator OVAs in `files/` |
 
-The lab has one network (192.168.0.0/24, domain `lab.test`) and, if you want it, a second one (192.168.10.0/24). A custom lab is saved as a blueprint in LabBuilder's `inventories/priv/`. You can build it again, **Edit** it, **Delete** it and grant it to users. Editing or deleting it doesn't change labs already built, and is refused while one is being built from it. The portal never changes blueprints it didn't make.
+The lab has one network (192.168.0.0/24, domain `lab.test`) and, if you want it, a second one (192.168.10.0/24). You choose the blueprint's name when you create it. It is saved as `<name>.yml` in LabBuilder's `inventories/`, next to LabBuilder's own blueprints, so `make` finds it too. (Git shows it there as a new file. If LabBuilder later gets a blueprint of the same name, `git pull` stops until you rename yours.) Ones made by earlier versions are in `inventories/priv/`; they keep working, and move when you save them again.
+
+You can build it again, **Edit** it, rename it (change the name under **Edit**; grants and labs already built go along), **Delete** it and grant it to users. Editing or deleting it doesn't change labs already built, and is refused while one is being built from it. The portal never changes blueprints it didn't make.
 
 ### How it works
 
