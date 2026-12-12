@@ -4,7 +4,7 @@
     Output lines become the job log. Any error ends the job as failed (exit 1).
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet('provision', 'start', 'stop', 'kill', 'destroy',
+    [Parameter(Mandatory)][ValidateSet('provision', 'start', 'stop', 'kill', 'destroy', 'destroy-built',
         'lab-snapshot', 'lab-restore', 'lab-snapdelete', 'lab-rename', 'lab-split',
         'template-enable', 'template-disable', 'template-master')][string]$Action,
     [Parameter(Mandatory)][string]$Lab,
@@ -114,8 +114,9 @@ function Register-LabVMsWait([string]$labName, $vapp) {
 }
 
 function Remove-LabVolume([string]$name) {
-    $null = Dismount-NcVol -Name $name -VserverContext $svm
-    $null = Set-NcVol -Name $name -Offline -VserverContext $svm
+    $v = Get-Vol $name   # an earlier delete may have stopped between these steps
+    if ($v.JunctionPath) { $null = Dismount-NcVol -Name $name -VserverContext $svm }
+    if ($v.State -ne 'offline') { $null = Set-NcVol -Name $name -Offline -VserverContext $svm }
     Remove-NcVol -Name $name -VserverContext $svm -Confirm:$false
 }
 function Assert-Clone([string]$name) {
@@ -191,6 +192,40 @@ switch ($Action) {
         }
         Remove-LabVolume $Lab
         Say "Deleted FlexClone volume $Lab"
+    }
+
+    'destroy-built' {
+        # A lab made by a LabBuilder build. The volume goes last: while it exists, a delete that
+        # stopped part-way can be run again.
+        $parts = Get-BuiltLab $Lab
+        Say "Deleting built lab $Lab"
+        foreach ($vm in $parts.VMs) {
+            if ($vm.PowerState -ne 'PoweredOff') { $null = Stop-VM -VM $vm -Confirm:$false; Say ":: powered off $($vm.Name)" }
+        }
+        foreach ($r in $parts.Rules) { Remove-DrsVMHostRule -Rule $r -Confirm:$false; Say ":: removed host rule $($r.Name)" }
+        foreach ($g in $parts.Groups) { Remove-DrsClusterGroup -DrsClusterGroup $g -Confirm:$false; Say ":: removed host rule group $($g.Name)" }
+        foreach ($vm in $parts.VMs) {
+            Remove-VM -VM $vm -Confirm:$false               # inventory only; the files go with the volume
+            Say ":: unregistered $($vm.Name)"
+        }
+        if ($parts.VApp) { Remove-VApp -VApp $parts.VApp -Confirm:$false; Say "Removed vApp $Lab" }
+        foreach ($p in $parts.Networks) {
+            $p.PortGroup | Remove-VirtualPortGroup -Confirm:$false
+            Say ":: removed port group $($p.PortGroup.Name) on $($p.Host.Name)"
+        }
+        if ($parts.ISOs.Count) {
+            $files = Get-View (Get-View ServiceInstance).Content.FileManager
+            $dc = (Get-LabCluster | Get-Datacenter).ExtensionData.MoRef
+            foreach ($iso in $parts.ISOs) { $files.DeleteDatastoreFile($iso, $dc); Say ":: deleted $iso" }
+        }
+        if ($parts.Datastore) {
+            foreach ($h in @($parts.Datastore | Get-VMHost)) {
+                Remove-Datastore -Datastore $parts.Datastore -VMHost $h -Confirm:$false
+                Say ":: unmounted datastore $Lab from $($h.Name)"
+            }
+        }
+        if ($parts.Volume) { Remove-LabVolume $Lab; Say "Deleted volume $Lab" }
+        Say "$Lab is deleted."
     }
 
     'lab-snapshot' {

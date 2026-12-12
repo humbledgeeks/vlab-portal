@@ -201,6 +201,18 @@ def run_step(build, step, blueprint, lab):
         raise BuildError(f"{step}: failed (exit code {code}). An admin can see the full log.")
 
 
+def remove_work_files(lab):
+    """What LabBuilder leaves on this host per VM: answer files with passwords, and ISOs made for one VM."""
+    if not re.fullmatch(r"lab_b\d+_[A-Za-z0-9_.-]+", lab):
+        return
+    for folder in (LABBUILDER / "files", *LABBUILDER.glob("roles/*/files")):
+        for p in folder.glob(f"{lab}_*"):
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                p.unlink(missing_ok=True)
+
+
 def handle(path):
     build = Build(path.stem)
 
@@ -208,9 +220,11 @@ def handle(path):
         build.finish("failed", "The build was stopped. Parts of the lab may exist.")
         sys.exit(0)   # systemd ends LabBuilder's own processes
     before = signal.signal(signal.SIGTERM, stopped)
+    lab = ""
     try:
         blueprint, lab = read_request(path)
         path.unlink()
+        build.save(lab=lab)
         build.progress(f"Building {lab} from {blueprint}")
         check(find_blueprint(blueprint), lab)
         for step in STEPS:
@@ -221,8 +235,9 @@ def handle(path):
     except Exception as e:   # never leave the portal waiting for a build that has ended
         build.finish("failed", f"The build runner failed: {type(e).__name__}. See journalctl --user -u vlab-portal-builder")
         raise
-    finally:
+    finally:   # also when stopped: sys.exit() passes through here
         signal.signal(signal.SIGTERM, before)
+        remove_work_files(lab)
         path.unlink(missing_ok=True)
 
 
@@ -238,6 +253,7 @@ def main():
             with open(f.parent / "progress.log", "a") as log:
                 log.write(f"[{now()}] The build was interrupted. Parts of the lab may exist.\n")
             write_json(f, {**status, "state": "failed", "finishedAt": now()})
+            remove_work_files(status.get("lab", ""))
     while True:
         path = next(REQUESTS.glob("*.json"), None)
         if not path:

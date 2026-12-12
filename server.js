@@ -139,7 +139,7 @@ app.get('/api/inventory', auth.requireUser, (req, res) => {
     const owner = r.owner_id ? users.get(r.owner_id) : null;
     return {
       name: r.name, template: r.template, description: desc[r.template] || '',
-      status: i ? (i.vapp ? i.vapp.status : 'Disabled') : 'Provisioning',
+      status: i ? (i.vapp ? i.vapp.status : 'Disabled') : (r.built && !activeJobs.has(r.name) ? 'Incomplete' : 'Provisioning'),
       gatewayIp: i && i.vapp ? i.vapp.gatewayIp : null, vmCount: i && i.vapp ? i.vapp.vmCount : 0,
       vms: i && i.vapp ? (i.vapp.vms || []) : [],
       sizeGB: i ? i.sizeGB : null, hasDiagram: !!builds.diagramPath(r.template),
@@ -194,10 +194,11 @@ app.post('/api/labs/:name/:action', auth.requireUser, (req, res, next) => {
   const { name, action } = req.params;
   if (!['start', 'stop', 'kill', 'destroy'].includes(action)) return next();   // e.g. /snapshots has its own route
   if (!vlab.isLabName(name) || !canUseLab(req, name)) return res.status(404).json({ error: 'No such lab.' });
-  if (!vlab.findLab(name)) return res.status(409).json({ error: 'This lab is not ready yet.' });
-  if (action === 'destroy' && labRow(name).built) return res.status(409).json({ error: "Built labs can't be deleted from the portal yet." });
+  // a built lab can be destroyed even when little of it exists (its build failed early)
+  const destroyBuilt = action === 'destroy' && !!labRow(name).built;
+  if (!destroyBuilt && !vlab.findLab(name)) return res.status(409).json({ error: 'This lab is not ready yet.' });
   try {
-    const id = jobs.enqueue(req.user.id, action, name, { lab: name });
+    const id = jobs.enqueue(req.user.id, destroyBuilt ? 'destroy-built' : action, name, { lab: name });
     audit(req, `lab.${action}`, name, { job: id });
     res.json({ ok: true, jobId: id });
   } catch (e) { res.status(e.status || 500).json({ error: e.message }); }

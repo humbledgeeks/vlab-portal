@@ -127,11 +127,11 @@ function pageHead(title, subtitle, ...tools) {
 // ---------- formatting ----------
 function statusPill(status, job) {
   if (job) return h('span', { class: 'pill warn busy' }, jobLabel(job.action) + '…');
-  const map = { Started: ['ok', 'Running'], Stopped: ['idle', 'Stopped'], Disabled: ['idle', 'Not imported'], Provisioning: ['warn busy', 'Provisioning'] };
+  const map = { Started: ['ok', 'Running'], Stopped: ['idle', 'Stopped'], Disabled: ['idle', 'Not imported'], Provisioning: ['warn busy', 'Provisioning'], Incomplete: ['bad', 'Incomplete'] };
   const [cls, label] = map[status] || ['warn', status || 'Unknown'];
   return h('span', { class: 'pill ' + cls }, label);
 }
-const JOB_LABELS = { 'lab-build': 'Building', provision: 'Provisioning', start: 'Starting', stop: 'Shutting down', kill: 'Powering off', destroy: 'Destroying',
+const JOB_LABELS = { 'lab-build': 'Building', provision: 'Provisioning', start: 'Starting', stop: 'Shutting down', kill: 'Powering off', destroy: 'Destroying', 'destroy-built': 'Destroying',
   'lab-snapshot': 'Taking snapshot', 'lab-restore': 'Restoring', 'lab-snapdelete': 'Deleting snapshot',
   'lab-rename': 'Renaming', 'lab-split': 'Split cloning',
   'template-enable': 'Enabling', 'template-disable': 'Disabling', 'template-master': 'Snapshotting template' };
@@ -219,11 +219,11 @@ function labButtons(lab, compact) {
   const running = lab.status === 'Started';
   return [
     running ? connectButton(lab, compact, false) : null,
-    !running ? h('button', { class: cls, disabled: busy, onclick: () => labAction(lab, 'start') }, 'Start') : null,
+    !running && lab.status !== 'Incomplete' ? h('button', { class: cls, disabled: busy, onclick: () => labAction(lab, 'start') }, 'Start') : null,
     running ? h('button', { class: cls, disabled: busy, onclick: () => labAction(lab, 'stop') }, 'Shut down') : null,
     running ? h('button', { class: cls + ' danger', disabled: busy, onclick: () => labAction(lab, 'kill') }, 'Power off') : null,
     compact ? h('a', { class: cls, href: `#/labs/${encodeURIComponent(lab.name)}` }, lab.built ? 'Open' : 'Snapshots') : null,
-    lab.built ? null : h('button', { class: cls + ' danger', disabled: busy, onclick: () => labAction(lab, 'destroy') }, 'Destroy'),
+    h('button', { class: cls + ' danger', disabled: busy, onclick: () => labAction(lab, 'destroy') }, 'Destroy'),
   ];
 }
 

@@ -143,6 +143,58 @@ function Repair-LabCopy([string]$copy, [string]$template) {
     if ($vms.Count -gt 1) { $null = New-DrsRule -Cluster $cluster -Name $copy -KeepTogether $true -VM (Get-LabVMs $copy) }
 }
 
+# Everything a LabBuilder build made for lab $name, found but not changed. Throws when something does not
+# look like it belongs to this lab alone, so a lab is either deleted whole or not touched.
+# Built labs are named lab_b<n>_...; catalog templates and lab copies never get past the first check.
+function Get-BuiltLab([string]$name) {
+    if ($name -cnotmatch '^lab_b\d+_[A-Za-z0-9_.-]+$') { throw "$name was not built from a blueprint; refusing." }
+    $mine = { param($n) $n -eq $name -or (& $own $n) }          # a network can also have just the lab's name
+    $own = { param($n) "$n".StartsWith("${name}_", [StringComparison]::OrdinalIgnoreCase) }
+    $svm = $Cfg.ontap.svm
+    $vols = @(Get-NcVol -Vserver $svm)
+    if (-not $vols.Count) { throw "ONTAP lists no volumes on $svm; refusing." }
+    $volume = $vols | Where-Object { $_.Name -eq $name }
+    if ($volume.VolumeCloneAttributes.VolumeCloneParentAttributes.Name) { throw "$name is a lab copy, not a built lab; refusing." }
+    $copies = @($vols | Where-Object { $_.VolumeCloneAttributes.VolumeCloneParentAttributes.Name -eq $name })
+    if ($copies.Count) { throw "$name has copies ($($copies.Name -join ', ')); refusing." }
+
+    $datastore = Get-Datastore | Where-Object { $_.Name -eq $name }
+    if ($datastore -and $volume.JunctionPath -and "$($datastore.RemotePath)".TrimEnd('/') -ne $volume.JunctionPath) {
+        throw "Datastore $name is $($datastore.RemotePath), not this lab's volume; refusing."
+    }
+    # the lab's VMs: in its vApp, on its datastore, or named after it
+    $vapp = Get-VApp | Where-Object { $_.Name -eq $name }
+    $inApp = @(if ($vapp) { $vapp | Get-VM | ForEach-Object Id })
+    $all = @(Get-VM)
+    $path = { param($vm) "$($vm.ExtensionData.Config.Files.VmPathName)" }
+    $onLab = { param($p) $p.StartsWith("[$name] ", [StringComparison]::OrdinalIgnoreCase) -or
+        $p.StartsWith("[$($Cfg.ontap.datastore)] $name/", [StringComparison]::OrdinalIgnoreCase) }
+    $vms = @($all | Where-Object { $inApp -contains $_.Id -or (& $onLab (& $path $_)) -or (& $own $_.Name) })
+    foreach ($vm in $vms) {
+        if (-not (& $own $vm.Name)) { throw "VM $($vm.Name) is in this lab but is not named after it; move it out first." }
+        if (-not (& $onLab (& $path $vm))) { throw "VM $($vm.Name) is stored outside the lab ($(& $path $vm)); refusing." }
+    }
+    $networks = @(Get-PortGroupsLike $name | Where-Object { & $mine $_.PortGroup.Name })
+    $others = @($all | Where-Object { $vms.Id -notcontains $_.Id })
+    $attached = @($others | Get-NetworkAdapter | Where-Object { & $mine $_.NetworkName })
+    if ($attached.Count) { throw "Other VMs use this lab's networks ($(@($attached.Parent.Name | Sort-Object -Unique) -join ', ')); disconnect them first." }
+
+    # ISOs made for this lab alone, in the top folder of the other datastores its hosts see
+    $isos = @()
+    foreach ($ds in @(Get-LabHosts | Get-Datastore | Where-Object { $_.Name -ne $name -and $_.State -eq 'Available' } | Sort-Object Id -Unique)) {
+        $spec = New-Object VMware.Vim.HostDatastoreBrowserSearchSpec
+        $spec.MatchPattern = "${name}_*.iso"
+        $found = (Get-View $ds.ExtensionData.Browser).SearchDatastore("[$($ds.Name)]", $spec)
+        $isos += @($found.File | Where-Object { & $own $_.Path } | ForEach-Object { "[$($ds.Name)] $($_.Path)" })
+    }
+    $cluster = Get-LabCluster
+    [pscustomobject]@{
+        VMs = $vms; VApp = $vapp; Networks = $networks; ISOs = $isos; Datastore = $datastore; Volume = $volume
+        Rules = @(Get-DrsVMHostRule -Cluster $cluster | Where-Object { $_.Name -eq "${name}_drs" })
+        Groups = @(Get-DrsClusterGroup -Cluster $cluster | Where-Object { $_.Name -in "${name}_vms", "${name}_host" })
+    }
+}
+
 function Stop-LabVMs([string]$name, [switch]$Hard) {
     $vms = @(Get-LabVMs $name | Where-Object { $_.PowerState -ne 'PoweredOff' })
     if (-not $vms.Count) { Say 'All VMs are already off.'; return }
