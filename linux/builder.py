@@ -31,6 +31,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -189,7 +190,7 @@ def fingerprint(*files):
 
 def publish_blueprints():
     """builds/blueprints.json: the blueprints the portal offers; builds/composer.json: what a custom one can have.
-    Returns the blueprints' names and whether the list changed."""
+    Returns the blueprints and whether the list changed."""
     out = BUILDS / "blueprints.json"
     try:
         known = {b["name"]: b for b in json.loads(out.read_text())}
@@ -219,14 +220,52 @@ def publish_blueprints():
         blueprints = list(pool.map(entry, sorted(paths)))
     write_json(out, blueprints)
     write_json(BUILDS / "composer.json", composer.options(LABBUILDER))
-    return list(paths), blueprints != list(known.values())
+    return blueprints, blueprints != list(known.values())
 
 
-def publish_diagrams(names):
-    """builds/diagrams/: LabBuilder's pictures of the blueprints. One without a picture gets it from "make diagram"."""
-    diagrams = BUILDS / "diagrams"
+def draw(name, folder):
+    """Draws a blueprint's diagram in this folder, as LabBuilder's "make diagram" does in its own. Returns the PNG, or None."""
+    env, quiet = environment(), {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "timeout": 180}
+    try:
+        subprocess.run([f"{LABBUILDER}/.venv/bin/python", "scripts/inv2drawio.py", str(find_blueprint(name)), folder],
+                       cwd=LABBUILDER, env=env, check=True, **quiet)
+        subprocess.run(["scripts/drawio2png.sh", f"{folder}/{name}.drawio"], cwd=LABBUILDER, env=env, check=True, **quiet)
+        return (Path(folder) / f"{name}.png").read_bytes()
+    except (OSError, subprocess.SubprocessError, BuildError) as e:
+        print(f"{name}: could not redraw the diagram: {e}", file=sys.stderr)
+        return None
+
+
+def put_picture(file, picture):
+    """By way of builds/, which the container can't write to: in catalog/ it could make the write follow a link."""
+    tmp = BUILDS / ".picture.tmp"
+    tmp.write_bytes(picture)
+    tmp.replace(file)
+
+
+def same_picture(file, picture):
+    """Whether this file in catalog/, which the container can write to, is a copy of this picture."""
+    try:
+        with os.fdopen(os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            info = os.fstat(f.fileno())
+            return stat.S_ISREG(info.st_mode) and info.st_size == len(picture) and f.read(len(picture)) == picture
+    except OSError:
+        return False
+
+
+def publish_diagrams(blueprints):
+    """builds/diagrams/: LabBuilder's pictures of the blueprints. One without a picture gets it from "make diagram".
+    One whose VMs have changed since is drawn again, here only: LabBuilder's own files stay as they are. A copy of the
+    old picture in catalog/ is replaced too; any other picture there was put there by someone and stays."""
+    diagrams, shown_file = BUILDS / "diagrams", BUILDS / "diagrams.json"   # the VMs that each picture shows
     diagrams.mkdir(exist_ok=True)
-    for name in names:
+    try:
+        shown = json.loads(shown_file.read_text())
+    except (OSError, ValueError):
+        shown = {}
+    now_shown = {}
+    for b in blueprints:
+        name, vms = b["name"], [[vm["name"], vm["type"]] for vm in b["vms"]]
         src, dst = LABBUILDER / "diagrams" / f"{name}.png", diagrams / f"{name}.png"
         if not src.is_file():
             try:   # the name matches LAB_NAME, so it is safe in the shell line make runs
@@ -234,8 +273,21 @@ def publish_diagrams(names):
                                stdin=subprocess.DEVNULL, timeout=180)
             except subprocess.TimeoutExpired:
                 print(f"{name}: drawing the diagram took too long", file=sys.stderr)
-        if src.is_file() and (not dst.exists() or dst.stat().st_mtime < src.stat().st_mtime):
-            shutil.copyfile(src, dst)   # not copy2: the container can't read a file with the original's SELinux label
+        old, new = dst.read_bytes() if dst.exists() else None, None
+        if src.is_file() and (old is None or dst.stat().st_mtime < src.stat().st_mtime):
+            new = src.read_bytes()
+        elif old and vms and shown.get(name, vms) != vms:   # no VMs: LabBuilder can't read the blueprint right now
+            with tempfile.TemporaryDirectory() as folder:
+                new = draw(name, folder)
+            if not new:
+                vms = shown[name]   # try again next time
+        if new:
+            if old and same_picture(ROOT / "catalog" / f"{name}.png", old):
+                put_picture(ROOT / "catalog" / f"{name}.png", new)
+            put_picture(dst, new)
+        if vms or name in shown:
+            now_shown[name] = vms or shown[name]
+    write_json(shown_file, now_shown)
 
 
 def custom_spec(path):
@@ -319,10 +371,10 @@ def blueprints_main():
             old.unlink()
     while True:   # again after a change: one made meanwhile doesn't start this service
         results = blueprint_requests(inbox)
-        names, changed = publish_blueprints()
+        blueprints, changed = publish_blueprints()
         for file, result in results.items():
             write_json(file, result)
-        publish_diagrams(names)
+        publish_diagrams(blueprints)
         if not changed and not inbox.names():
             break
 
