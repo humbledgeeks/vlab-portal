@@ -142,7 +142,8 @@ def fingerprint(*files):
 
 
 def publish_blueprints():
-    """builds/blueprints.json: the blueprints the portal offers; builds/diagrams/: LabBuilder's pictures of them."""
+    """builds/blueprints.json: the blueprints the portal offers; builds/diagrams/: LabBuilder's pictures of them.
+    Returns whether the list changed."""
     out = BUILDS / "blueprints.json"
     try:
         known = {b["name"]: b for b in json.loads(out.read_text())}
@@ -174,6 +175,7 @@ def publish_blueprints():
         src, dst = LABBUILDER / "diagrams" / f"{name}.png", diagrams / f"{name}.png"
         if src.is_file() and (not dst.exists() or dst.stat().st_mtime < src.stat().st_mtime):
             shutil.copy2(src, dst)
+    return blueprints != list(known.values())
 
 
 def run_step(build, step, blueprint, lab):
@@ -262,7 +264,8 @@ def main():
             handle(path)
         else:
             path.unlink()   # not one of the portal's, or already built
-    publish_blueprints()
+    while publish_blueprints():   # again after a change: one made meanwhile doesn't start this service
+        pass
 
 
 if __name__ == "__main__":
