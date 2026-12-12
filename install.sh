@@ -202,16 +202,21 @@ UNIT
     U="$HOME/.config/systemd/user"; mkdir -p "$U"
     cat > "$U/vlab-portal-builder.path" <<UNIT
 [Unit]
-Description=vLab Portal: a LabBuilder build was requested
+Description=vLab Portal: a LabBuilder build was requested, or LabBuilder's blueprints changed
 [Path]
 PathExistsGlob=$ROOT/data/build-requests/*.json
+PathChanged=$LB_DIR/inventories
+PathChanged=$LB_DIR/inventories/priv
+PathChanged=$LB_DIR/files
 [Install]
 WantedBy=default.target
 UNIT
-    # also runs once at boot, to mark a build that a host restart cut off
+    # also runs once at boot: marks a build that a host restart cut off, and lists the blueprints
     cat > "$U/vlab-portal-builder.service" <<UNIT
 [Unit]
 Description=vLab Portal: LabBuilder build runner
+# copying many files to LabBuilder starts it often; that must not disable it
+StartLimitIntervalSec=0
 [Service]
 Type=oneshot
 Environment="LABBUILDER_DIR=$LB_DIR"

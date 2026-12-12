@@ -1,0 +1,45 @@
+# Prints what linux/builder.py needs to know about a blueprint, for the lab name it is given: the names it
+# would use (some blueprints have fixed datastore or network names, which two builds would share), its
+# VMs by type with their memory, and the installer files LabBuilder can't download.
+# It only evaluates variables, the way LabBuilder's playbooks/prep.yml loads them; it contacts nothing.
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ labbuilder }}/defaults/main.yml"
+    - ["{{ labbuilder }}/vars/secrets.yml", "{{ labbuilder }}/defaults/main.yml"]
+    - "{{ labbuilder }}/vars/main.yml"
+  vars:
+    vm_groups: [pfsense, dc, winservers, vcenter, esx, nestedesx, centos, ubuntu, proxmox, xcpng, hvm, nutanix,
+                vsims, ontapselecteval, storagegrid, aiqum, ovf]
+    # what a VM gets when its blueprint sets no vm_memory_mb (the defaults of LabBuilder's roles); 4096 for the rest
+    default_mb: {pfsense: 1024, dc: 2048, winservers: 2048, esx: 8192, nestedesx: 8192, vcenter: 14336, hvm: 49152,
+                 nutanix: 49152, vsims: 8192, ontapselecteval: 16384, storagegrid: 24576, aiqum: 12288}
+    info:
+      names:
+        prefix: "{{ lab_prefix | default('') }}"
+        datastore: "{{ lab_vm_datastore | default('') }}"
+        networks: "{{ [lab_lan1_portgroup | default(''), lab_lan2_portgroup | default(''), lab_lan3_portgroup | default(''),
+                       lab_lan4_portgroup | default(''), lab_lan5_portgroup | default(''), lab_lan6_portgroup | default(''),
+                       lab_lan7_portgroup | default(''), lab_lan8_portgroup | default('')] | select | list }}"
+      vms: >-
+        {%- set out = [] -%}
+        {%- for g in vm_groups -%}{%- for h in groups[g] | default([]) -%}
+        {%- if hostvars[h].state | default('present') != 'absent' -%}{%- set _ = out.append({'name': h, 'type': g, 'memMB': hostvars[h].vm_memory_mb | default(default_mb[g] | default(4096)) | int}) -%}{%- endif -%}
+        {%- endfor -%}{%- endfor -%}
+        {{ out }}
+      files: >-
+        {%- set out = [] -%}
+        {%- for g in vm_groups -%}{%- for h in groups[g] | default([]) -%}
+        {%- set v = hostvars[h] -%}
+        {%- if v.state | default('present') != 'absent' -%}
+        {%- if v.ovf_file | default('') -%}{%- set _ = out.append(v.ovf_file | string) -%}
+        {%- elif g == 'vsims' and v.ovf_version | default('') -%}{%- set _ = out.append('files/vsim-netapp-DOT' ~ v.ovf_version ~ '-cm_nodar.ova') -%}{%- endif -%}
+        {%- if g == 'esx' and v.install_iso | default('') -%}{%- set _ = out.append('files/' ~ v.install_iso) -%}{%- endif -%}
+        {%- if g == 'aiqum' and v.install_file | default('') -%}{%- set _ = out.append('files/' ~ (v.install_file | basename)) -%}{%- endif -%}
+        {%- endif -%}
+        {%- endfor -%}{%- endfor -%}
+        {{ out | unique | list }}
+  tasks:
+    - ansible.builtin.debug:
+        msg: "INFO={{ info | to_json | b64encode }}"

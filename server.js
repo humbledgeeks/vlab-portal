@@ -52,8 +52,12 @@ app.use('/api', (req, res, next) => {
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const isAdmin = (req) => req.user && req.user.role === 'admin';
 const userGrants = (userId) => db.prepare('SELECT template FROM grants WHERE user_id = ?').all(userId).map((r) => r.template);
+const blueprintGrants = (userId) => db.prepare('SELECT blueprint FROM blueprint_grants WHERE user_id = ?').all(userId).map((r) => r.blueprint);
 const labRow = (name) => db.prepare('SELECT * FROM labs WHERE name = ?').get(name);
+// copies and built labs together; both are in labs from the moment they are asked for
 const ownedCount = (userId) => db.prepare('SELECT COUNT(*) n FROM labs WHERE owner_id = ?').get(userId).n;
+const overLimit = (req) => (!isAdmin(req) && ownedCount(req.user.id) >= req.user.max_labs
+  ? `You already have ${ownedCount(req.user.id)} lab(s); your limit is ${req.user.max_labs}. Delete one first.` : null);
 
 function canUseLab(req, name) {
   const row = labRow(name);
@@ -91,7 +95,7 @@ app.get('/api/site', (req, res) => res.json({ name: siteName() }));
 app.get('/api/me', auth.requireUser, (req, res) => {
   res.json({
     user: { id: req.user.id, username: req.user.username, displayName: req.user.display_name, role: req.user.role,
-      maxLabs: req.user.max_labs, mustChangePassword: !!req.user.must_change_password },
+      maxLabs: req.user.max_labs, mayBuild: builds.available() && (isAdmin(req) || !!req.user.may_build), mustChangePassword: !!req.user.must_change_password },
     site: { name: siteName(), guacamole: guac.enabled(), maxSnapshotsPerLab: config.labs.maxSnapshotsPerLab },
   });
 });
@@ -126,9 +130,10 @@ app.get('/api/inventory', auth.requireUser, (req, res) => {
       gatewayIp: t.vapp ? t.vapp.gatewayIp : null, vms: t.vapp ? (t.vapp.vms || []) : [] } : {}),
   }));
 
-  const instByName = new Map(inv.instances.map((i) => [i.name, i]));
+  const instByName = new Map([...inv.instances, ...inv.built].map((i) => [i.name, i]));
   const rows = admin ? db.prepare('SELECT * FROM labs ORDER BY name').all()
     : db.prepare('SELECT * FROM labs WHERE owner_id = ? ORDER BY name').all(req.user.id);
+  const lastBuild = db.prepare(`SELECT status FROM jobs WHERE action = 'lab-build' AND target = ? ORDER BY id DESC LIMIT 1`);
   const labs = rows.map((r) => {
     const i = instByName.get(r.name);
     const owner = r.owner_id ? users.get(r.owner_id) : null;
@@ -137,10 +142,11 @@ app.get('/api/inventory', auth.requireUser, (req, res) => {
       status: i ? (i.vapp ? i.vapp.status : 'Disabled') : 'Provisioning',
       gatewayIp: i && i.vapp ? i.vapp.gatewayIp : null, vmCount: i && i.vapp ? i.vapp.vmCount : 0,
       vms: i && i.vapp ? (i.vapp.vms || []) : [],
-      sizeGB: i ? i.sizeGB : null, hasDiagram: !!vlab.diagramPath(r.template),
+      sizeGB: i ? i.sizeGB : null, hasDiagram: !!builds.diagramPath(r.template),
+      built: !!r.built, buildFailed: !!r.built && (lastBuild.get(r.name) || {}).status === 'failed',
       owner: owner ? { id: owner.id, username: owner.username } : null,
       job: activeJobs.get(r.name) || null,
-      snapshots: i ? snapshotsOf(i) : [],
+      snapshots: i && !r.built ? snapshotsOf(i) : [],
     };
   });
 
@@ -158,7 +164,7 @@ app.post('/api/inventory/refresh', auth.requireUser, auth.requireAdmin, (req, re
 });
 
 app.get('/api/diagram/:template', auth.requireUser, (req, res) => {
-  const p = vlab.diagramPath(req.params.template);
+  const p = builds.diagramPath(req.params.template);
   if (!p) return res.status(404).end();
   res.set('Cache-Control', 'private, no-cache');   // revalidate (ETag) so an uploaded diagram shows at once
   res.sendFile(p);
@@ -170,9 +176,8 @@ app.post('/api/catalog/:template/provision', auth.requireUser, (req, res) => {
   const inv = vlab.inventory();
   if (!vlab.isLabName(t) || !inv.templates.some((x) => x.name === t)) return res.status(404).json({ error: 'No such catalog lab.' });
   if (!isAdmin(req) && !userGrants(req.user.id).includes(t)) return res.status(403).json({ error: 'You do not have access to this lab.' });
-  if (!isAdmin(req) && ownedCount(req.user.id) >= req.user.max_labs) {
-    return res.status(409).json({ error: `You already have ${req.user.max_labs} lab(s), your limit. Destroy one first.` });
-  }
+  const over = overLimit(req);
+  if (over) return res.status(409).json({ error: over });
   const name = vlab.nextInstanceName(t);
   db.prepare('INSERT INTO labs (name, template, owner_id) VALUES (?,?,?)').run(name, t, req.user.id);
   try {
@@ -189,7 +194,8 @@ app.post('/api/labs/:name/:action', auth.requireUser, (req, res, next) => {
   const { name, action } = req.params;
   if (!['start', 'stop', 'kill', 'destroy'].includes(action)) return next();   // e.g. /snapshots has its own route
   if (!vlab.isLabName(name) || !canUseLab(req, name)) return res.status(404).json({ error: 'No such lab.' });
-  if (!vlab.inventory().instances.some((i) => i.name === name)) return res.status(409).json({ error: 'This lab is not ready yet.' });
+  if (!vlab.findLab(name)) return res.status(409).json({ error: 'This lab is not ready yet.' });
+  if (action === 'destroy' && labRow(name).built) return res.status(409).json({ error: "Built labs can't be deleted from the portal yet." });
   try {
     const id = jobs.enqueue(req.user.id, action, name, { lab: name });
     audit(req, `lab.${action}`, name, { job: id });
@@ -202,7 +208,7 @@ app.get('/api/labs/:name/connect', auth.requireUser, (req, res) => {
   const row = vlab.isLabName(name) && canUseLab(req, name);
   if (!row) return res.status(404).json({ error: 'No such lab.' });
   if (!guac.enabled()) return res.status(503).json({ error: 'Remote desktop is not configured yet.' });
-  const inst = vlab.inventory().instances.find((i) => i.name === name);
+  const inst = vlab.findLab(name);
   sendConnectUrl(req, res, inst, name, row.template);
 });
 
@@ -231,6 +237,7 @@ function snapshotsOf(inst) {
 function labForSnapshots(req, res) {
   const { name } = req.params;
   if (!vlab.isLabName(name) || !canUseLab(req, name)) { res.status(404).json({ error: 'No such lab.' }); return null; }
+  if (labRow(name).built) { res.status(409).json({ error: 'This works for lab copies only, not for built labs.' }); return null; }
   const inst = vlab.inventory().instances.find((i) => i.name === name);
   if (!inst) { res.status(409).json({ error: 'This lab is not ready yet.' }); return null; }
   return inst;
@@ -301,13 +308,42 @@ app.get('/api/jobs/:id', auth.requireUser, (req, res) => {
   res.json(j);
 });
 
-// ---- admin: build a LabBuilder blueprint ---------------------------------------------------
-app.post('/api/builds', auth.requireUser, auth.requireAdmin, (req, res) => {
+// ---- LabBuilder blueprints -----------------------------------------------------------------
+// The blueprints someone may build: all for an admin; for a user the granted ones, once an admin
+// has turned on "may build" for them.
+function buildable(req) {
+  if (!builds.available()) return [];
+  const all = builds.blueprints();
+  if (isAdmin(req)) return all;
+  if (!req.user.may_build) return [];
+  const granted = new Set(blueprintGrants(req.user.id));
+  return all.filter((b) => granted.has(b.name));
+}
+
+app.get('/api/blueprints', auth.requireUser, (req, res) => {
+  const desc = vlab.descriptions();
+  res.json({
+    available: builds.available(),
+    quota: { used: ownedCount(req.user.id), max: isAdmin(req) ? null : req.user.max_labs },
+    blueprints: buildable(req).map((b) => ({
+      name: b.name, description: desc[b.name] || '', hasDiagram: !!builds.diagramPath(b.name),
+      vms: b.vms.map((vm) => ({ name: vm.name, type: vm.type })), memoryGB: builds.memoryGB(b),
+      problem: b.problem && !isAdmin(req) ? "This lab can't be built right now. Ask an administrator." : b.problem,
+    })),
+  });
+});
+
+app.post('/api/builds', auth.requireUser, (req, res) => {
   const { blueprint } = req.body || {};
   if (!builds.available()) return res.status(503).json({ error: 'LabBuilder is not set up for this portal.' });
-  if (!vlab.isLabName(blueprint)) return res.status(400).json({ error: 'Choose a blueprint.' });
+  const b = buildable(req).find((x) => x.name === blueprint);
+  if (!b) return res.status(403).json({ error: 'There is no such blueprint, or you do not have access to it.' });
+  if (b.problem) return res.status(409).json({ error: isAdmin(req) ? b.problem : "This lab can't be built right now. Ask an administrator." });
+  const refused = overLimit(req) || builds.noRoom(b);
+  if (refused) return res.status(409).json({ error: refused });
   const lab = vlab.nextBuildName(blueprint, req.user.username);
   const build = crypto.randomBytes(4).toString('hex');
+  db.prepare('INSERT INTO labs (name, template, owner_id, built) VALUES (?,?,?,1)').run(lab, blueprint, req.user.id);
   const id = jobs.enqueue(req.user.id, 'lab-build', lab, { blueprint, lab, build });
   audit(req, 'lab.build', lab, { blueprint, job: id });
   res.json({ ok: true, name: lab, jobId: id });
@@ -371,10 +407,14 @@ app.put('/api/catalog/:template/description', auth.requireUser, auth.requireAdmi
 const USERNAME = /^[A-Za-z0-9][A-Za-z0-9._-]{1,31}$/;
 
 app.get('/api/users', auth.requireUser, auth.requireAdmin, (req, res) => {
-  const users = db.prepare(`SELECT id, username, display_name, role, max_labs, disabled, must_change_password,
+  const users = db.prepare(`SELECT id, username, display_name, role, max_labs, may_build, disabled, must_change_password,
     created_at, last_login_at, (SELECT COUNT(*) FROM labs l WHERE l.owner_id = users.id) AS labs FROM users ORDER BY username`).all();
   const grants = db.prepare('SELECT user_id, template FROM grants').all();
-  for (const u of users) u.grants = grants.filter((g) => g.user_id === u.id).map((g) => g.template);
+  const blueprints = db.prepare('SELECT user_id, blueprint FROM blueprint_grants').all();
+  for (const u of users) {
+    u.grants = grants.filter((g) => g.user_id === u.id).map((g) => g.template);
+    u.blueprints = blueprints.filter((g) => g.user_id === u.id).map((g) => g.blueprint);
+  }
   res.json(users);
 });
 
@@ -384,10 +424,11 @@ app.post('/api/users', auth.requireUser, auth.requireAdmin, (req, res) => {
   if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(b.username)) return res.status(409).json({ error: 'That username is taken.' });
   const pw = tempPassword();
   const role = b.role === 'admin' ? 'admin' : 'user';
-  const maxLabs = Math.max(0, Math.min(parseInt(b.maxLabs, 10) || 1, 50));
-  const info = db.prepare(`INSERT INTO users (username, display_name, password_hash, role, max_labs, must_change_password)
-    VALUES (?,?,?,?,?,1)`).run(b.username, String(b.displayName || '').slice(0, 80), auth.hashPassword(pw), role, maxLabs);
-  audit(req, 'user.create', b.username, { role, maxLabs });
+  const maxLabs = Math.max(0, Math.min(parseInt(b.maxLabs ?? 5, 10) || 0, 50));
+  const mayBuild = b.mayBuild ? 1 : 0;
+  const info = db.prepare(`INSERT INTO users (username, display_name, password_hash, role, max_labs, may_build, must_change_password)
+    VALUES (?,?,?,?,?,?,1)`).run(b.username, String(b.displayName || '').slice(0, 80), auth.hashPassword(pw), role, maxLabs, mayBuild);
+  audit(req, 'user.create', b.username, { role, maxLabs, mayBuild });
   res.json({ id: Number(info.lastInsertRowid), temporaryPassword: pw });
 });
 
@@ -401,10 +442,11 @@ app.patch('/api/users/:id', auth.requireUser, auth.requireAdmin, (req, res) => {
     display_name: b.displayName !== undefined ? String(b.displayName).slice(0, 80) : u.display_name,
     role: b.role === 'admin' || b.role === 'user' ? b.role : u.role,
     max_labs: b.maxLabs !== undefined ? Math.max(0, Math.min(parseInt(b.maxLabs, 10) || 0, 50)) : u.max_labs,
+    may_build: b.mayBuild !== undefined ? (b.mayBuild ? 1 : 0) : u.may_build,
     disabled: b.disabled !== undefined ? (b.disabled ? 1 : 0) : u.disabled,
   };
-  db.prepare('UPDATE users SET display_name=?, role=?, max_labs=?, disabled=? WHERE id=?')
-    .run(next.display_name, next.role, next.max_labs, next.disabled, id);
+  db.prepare('UPDATE users SET display_name=?, role=?, max_labs=?, may_build=?, disabled=? WHERE id=?')
+    .run(next.display_name, next.role, next.max_labs, next.may_build, next.disabled, id);
   if (next.disabled) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
   audit(req, 'user.update', u.username, next);
   res.json({ ok: true });
@@ -425,15 +467,20 @@ app.put('/api/users/:id/grants', auth.requireUser, auth.requireAdmin, (req, res)
   const id = parseInt(req.params.id, 10);
   const u = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   if (!u) return res.status(404).json({ error: 'No such user.' });
-  const list = Array.isArray((req.body || {}).templates) ? req.body.templates.filter(vlab.isLabName) : [];
+  const names = (x) => (Array.isArray(x) ? x.filter(vlab.isLabName) : []);
+  const list = names((req.body || {}).templates);
+  const blueprints = names((req.body || {}).blueprints);
   db.exec('BEGIN');
   try {
     db.prepare('DELETE FROM grants WHERE user_id = ?').run(id);
     const ins = db.prepare('INSERT OR IGNORE INTO grants (user_id, template) VALUES (?,?)');
     for (const t of list) ins.run(id, t);
+    db.prepare('DELETE FROM blueprint_grants WHERE user_id = ?').run(id);
+    const insBlueprint = db.prepare('INSERT OR IGNORE INTO blueprint_grants (user_id, blueprint) VALUES (?,?)');
+    for (const t of blueprints) insBlueprint.run(id, t);
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
-  audit(req, 'user.grants', u.username, list);
+  audit(req, 'user.grants', u.username, { catalog: list, blueprints });
   res.json({ ok: true });
 });
 

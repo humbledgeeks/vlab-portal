@@ -8,6 +8,8 @@ request, runs LabBuilder's "make prep", "make build" and "make post", and writes
     status.json    state, current step and result
     progress.log   steps and play names only; safe to show to the lab's owner
     full.log       all Ansible output. It can contain passwords: the portal shows it to admins only
+It also publishes the list of blueprints (builds/blueprints.json), again whenever they change.
+
 builds/ is mounted read-only in the container, and nothing in a request is trusted: the container must
 not be able to run or overwrite anything on the host beyond building an existing blueprint.
 
@@ -17,10 +19,12 @@ import base64
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -94,23 +98,82 @@ def environment():
             "ANSIBLE_NOCOLOR": "1", "ANSIBLE_FORCE_COLOR": "0"}
 
 
-def check_names(blueprint, lab):
-    """Refuses a blueprint whose datastore, VMs or networks would not be named after this lab."""
+def inspect(blueprint, lab):
+    """What linux/blueprint-info.yml finds out about a blueprint, when built as this lab."""
     r = subprocess.run(
-        [f"{LABBUILDER}/.venv/bin/ansible-playbook", str(ROOT / "linux" / "check-names.yml"), "-i", str(blueprint),
+        [f"{LABBUILDER}/.venv/bin/ansible-playbook", str(ROOT / "linux" / "blueprint-info.yml"), "-i", str(blueprint),
          "-e", json.dumps({"lab_name": lab, "labbuilder": str(LABBUILDER)})],
         cwd=LABBUILDER, env=environment(), stdin=subprocess.DEVNULL, capture_output=True, text=True)
-    found = re.search(r"NAMES=([A-Za-z0-9+/=]+)", r.stdout)
+    found = re.search(r"INFO=([A-Za-z0-9+/=]+)", r.stdout)
     if r.returncode or not found:
-        raise BuildError("The blueprint could not be read. Check it with: make graph " + blueprint.stem)
-    names = json.loads(base64.b64decode(found.group(1)))
+        raise BuildError("LabBuilder can't read this blueprint.")
+    return json.loads(base64.b64decode(found.group(1)))
+
+
+def fixed_names(names, lab):
+    """Names that would not be this lab's own, so another build would use them too."""
     fixed = [n for n in names["networks"] if n != lab and not n.startswith(lab + "_")]
     if names["datastore"] != lab:
         fixed.append(names["datastore"] or "(no datastore)")
     if names["prefix"] != lab + "_":
         fixed.append(f"VM name prefix '{names['prefix']}'")
+    return fixed
+
+
+def problem(info, lab):
+    """Why a blueprint can't be built as this lab, or None."""
+    fixed = fixed_names(info["names"], lab)
     if fixed:
-        raise BuildError(f"{blueprint.stem} has fixed names, so it can't be built as {lab}: {', '.join(fixed)}")
+        return f"It has fixed names that other labs would share: {', '.join(fixed)}."
+    missing = [f for f in info["files"] if not (LABBUILDER / f).exists()]
+    if missing:
+        return f"Missing from LabBuilder: {', '.join(missing)}."
+    return None
+
+
+def check(blueprint, lab):
+    why = problem(inspect(blueprint, lab), lab)
+    if why:
+        raise BuildError(f"{blueprint.stem} can't be built. {why}")
+
+
+def fingerprint(*files):
+    return [[f.stat().st_mtime_ns, f.stat().st_size] if f.exists() else None for f in files]
+
+
+def publish_blueprints():
+    """builds/blueprints.json: the blueprints the portal offers; builds/diagrams/: LabBuilder's pictures of them."""
+    out = BUILDS / "blueprints.json"
+    try:
+        known = {b["name"]: b for b in json.loads(out.read_text())}
+    except (OSError, ValueError):
+        known = {}
+    paths = {}
+    for folder in ("inventories/priv", "inventories"):   # the second wins, as in LabBuilder's Makefile
+        paths.update({p.stem: p for p in (LABBUILDER / folder).glob("lab_*.yml") if LAB_NAME.fullmatch(p.stem)})
+    common = [ROOT / "linux" / "blueprint-info.yml"] + [LABBUILDER / f for f in ("defaults/main.yml", "vars/main.yml", "vars/secrets.yml")]
+
+    def entry(name):
+        path, lab = paths[name], "lab_b0_check"
+        key = fingerprint(path, *common)
+        info = known.get(name, {})
+        if info.get("key") != key:   # reading one takes a second or two; most have not changed
+            try:
+                info = inspect(path, lab)
+            except BuildError as e:
+                return {"name": name, "key": None, "vms": [], "problem": str(e)}
+        return {"name": name, "key": key, "names": info["names"], "files": info["files"], "vms": info["vms"],
+                "problem": problem(info, lab)}
+
+    with ThreadPoolExecutor(4) as pool:
+        blueprints = list(pool.map(entry, sorted(paths)))
+    write_json(out, blueprints)
+    diagrams = BUILDS / "diagrams"
+    diagrams.mkdir(exist_ok=True)
+    for name in paths:
+        src, dst = LABBUILDER / "diagrams" / f"{name}.png", diagrams / f"{name}.png"
+        if src.is_file() and (not dst.exists() or dst.stat().st_mtime < src.stat().st_mtime):
+            shutil.copy2(src, dst)
 
 
 def run_step(build, step, blueprint, lab):
@@ -144,12 +207,12 @@ def handle(path):
     def stopped(*_):
         build.finish("failed", "The build was stopped. Parts of the lab may exist.")
         sys.exit(0)   # systemd ends LabBuilder's own processes
-    signal.signal(signal.SIGTERM, stopped)
+    before = signal.signal(signal.SIGTERM, stopped)
     try:
         blueprint, lab = read_request(path)
         path.unlink()
         build.progress(f"Building {lab} from {blueprint}")
-        check_names(find_blueprint(blueprint), lab)
+        check(find_blueprint(blueprint), lab)
         for step in STEPS:
             run_step(build, step, blueprint, lab)
         build.finish("succeeded", f"{lab} is built.")
@@ -159,6 +222,7 @@ def handle(path):
         build.finish("failed", f"The build runner failed: {type(e).__name__}. See journalctl --user -u vlab-portal-builder")
         raise
     finally:
+        signal.signal(signal.SIGTERM, before)
         path.unlink(missing_ok=True)
 
 
@@ -182,6 +246,7 @@ def main():
             handle(path)
         else:
             path.unlink()   # not one of the portal's, or already built
+    publish_blueprints()
 
 
 if __name__ == "__main__":
