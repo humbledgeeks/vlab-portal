@@ -34,7 +34,8 @@
         {%- set v = hostvars[h] -%}
         {%- if v.state | default('present') != 'absent' -%}
         {%- if v.ovf_file | default('') -%}{%- set _ = out.append(v.ovf_file | string) -%}
-        {%- elif g == 'vsims' and v.ovf_version | default('') -%}{%- set _ = out.append('files/vsim-netapp-DOT' ~ v.ovf_version ~ '-cm_nodar.ova') -%}{%- endif -%}
+        {%- elif g == 'vsims' and v.ovf_version | default('') -%}{%- set _ = out.append('files/vsim-netapp-DOT' ~ v.ovf_version ~ '-cm_nodar.ova') -%}
+        {%- elif g == 'ontapselecteval' -%}{%- set _ = out.append('files/' ~ v.ontap_version | default('9.16.1') ~ '_DataONTAPv-esx-standalone-eval-nodar.ova') -%}{%- endif -%}
         {%- if g == 'esx' and v.install_iso | default('') -%}{%- set _ = out.append('files/' ~ v.install_iso) -%}{%- endif -%}
         {%- if g == 'aiqum' and v.install_file | default('') -%}{%- set _ = out.append('files/' ~ (v.install_file | basename)) -%}{%- endif -%}
         {%- endif -%}

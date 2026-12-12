@@ -54,7 +54,7 @@ step 'Checking prerequisites'
 command -v podman >/dev/null 2>&1 || die 'podman is not installed:  sudo dnf install -y podman'
 [[ "$ROOT" != *[[:space:]]* ]] || die "Install the portal in a path without spaces (now: $ROOT)."
 [[ -z "$LB_VARS" || -r "$LB_VARS" ]] || die "Can't read the LabBuilder vars file: $LB_VARS"
-mkdir -p "$ROOT/data/build-requests" "$ROOT/catalog" "$ROOT/logs" "$ROOT/builds"
+mkdir -p "$ROOT/data/build-requests" "$ROOT/data/blueprint-requests" "$ROOT/catalog" "$ROOT/logs" "$ROOT/builds"
 chmod 700 "$ROOT/data" "$ROOT/builds"
 [[ -f "$ROOT/config.json" ]] || ( umask 077; : > "$ROOT/config.json" )
 chmod 600 "$ROOT/config.json"
@@ -202,37 +202,50 @@ UNIT
     U="$HOME/.config/systemd/user"; mkdir -p "$U"
     cat > "$U/vlab-portal-builder.path" <<UNIT
 [Unit]
-Description=vLab Portal: a LabBuilder build was requested, or LabBuilder's blueprints changed
+Description=vLab Portal: a LabBuilder build was requested
 [Path]
 PathExistsGlob=$ROOT/data/build-requests/*.json
+[Install]
+WantedBy=default.target
+UNIT
+    cat > "$U/vlab-portal-blueprints.path" <<UNIT
+[Unit]
+Description=vLab Portal: LabBuilder's blueprints changed, or an admin wants to change one
+[Path]
+PathExistsGlob=$ROOT/data/blueprint-requests/*.json
 PathChanged=$LB_DIR/inventories
 PathChanged=$LB_DIR/inventories/priv
 PathChanged=$LB_DIR/files
 [Install]
 WantedBy=default.target
 UNIT
-    # also runs once at boot: marks a build that a host restart cut off, and lists the blueprints
-    cat > "$U/vlab-portal-builder.service" <<UNIT
+    # both also run once at boot: to mark a build that a host restart cut off, and to list the blueprints
+    for s in builder blueprints; do
+      cat > "$U/vlab-portal-$s.service" <<UNIT
 [Unit]
-Description=vLab Portal: LabBuilder build runner
+Description=vLab Portal: LabBuilder $([[ $s == builder ]] && echo 'build runner' || echo 'blueprint list')
 # copying many files to LabBuilder starts it often; that must not disable it
 StartLimitIntervalSec=0
 [Service]
 Type=oneshot
 Environment="LABBUILDER_DIR=$LB_DIR"
-ExecStart=/usr/bin/python3 $ROOT/linux/builder.py
+ExecStart=/usr/bin/python3 $ROOT/linux/builder.py$([[ $s == builder ]] || echo ' --blueprints')
 Restart=on-failure
 RestartSec=10
 [Install]
 WantedBy=default.target
 UNIT
+    done
     info "Labs can be built with LabBuilder ($LB_DIR)."
   fi
   systemctl --user daemon-reload
-  if [[ -f "$HOME/.config/systemd/user/vlab-portal-builder.path" ]]; then
-    systemctl --user enable -q vlab-portal-builder.service
-    systemctl --user enable -q --now vlab-portal-builder.path
-    systemctl --user start --no-block vlab-portal-builder.service
+  if [[ -f "$HOME/.config/systemd/user/vlab-portal-blueprints.path" ]]; then
+    for s in builder blueprints; do
+      systemctl --user enable -q "vlab-portal-$s.service"
+      systemctl --user enable -q --now "vlab-portal-$s.path"
+      systemctl --user restart "vlab-portal-$s.path"   # an update can change what it watches
+      systemctl --user start --no-block "vlab-portal-$s.service"
+    done
   fi
   [[ ! -f "$HOME/.config/systemd/user/vlab-portal-diagrams.path" ]] || systemctl --user enable -q --now vlab-portal-diagrams.path
   # the path unit runs only when the list changes; one run now covers a list from before this install

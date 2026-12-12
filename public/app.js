@@ -59,6 +59,8 @@ const routes = [
   [/^#\/catalog$/, viewCatalog],
   [/^#\/catalog\/([\w.-]+)$/, viewTemplate, false, true],
   [/^#\/blueprints$/, viewBlueprints],
+  [/^#\/blueprints\/new$/, () => viewComposer(), false, true],
+  [/^#\/blueprints\/edit\/([\w.-]+)$/, viewComposer, false, true],
   [/^#\/labs$/, viewLabs],
   [/^#\/labs\/([\w.-]+)$/, viewLab],
   [/^#\/jobs$/, viewJobs],
@@ -501,22 +503,106 @@ async function viewBlueprints() {
     el: h('div', { class: 'card lab-card' },
       h('div', { class: 'thumb' }, diagram(b.name, b.hasDiagram)),
       h('div', { class: 'body' },
-        h('div', { class: 'title' }, h('span', {}, b.name)),
+        h('div', { class: 'title' }, h('span', {}, b.name), b.custom ? h('span', { class: 'pill idle' }, 'Custom') : null),
         h('div', { class: 'desc' }, b.description || 'No description yet.'),
         h('details', { class: 'lab-sub' }, h('summary', {}, `${b.vms.length} VMs · ${b.memoryGB} GB memory`),
           h('ul', {}, b.vms.map((vm) => h('li', {}, `${vm.name}: ${VM_TYPES[vm.type] || vm.type}`)))),
         b.problem ? h('div', { class: 'error-text' }, b.problem) : null),
       h('div', { class: 'foot' }, h('button', { class: 'btn primary', disabled: full || !!b.problem,
-        title: full ? `You're at your limit of ${quota.max} lab(s)` : '', onclick: () => buildLab(b) }, 'Build'))) }));
+        title: full ? `You're at your limit of ${quota.max} lab(s)` : '', onclick: () => buildLab(b) }, 'Build'),
+        b.custom ? [h('a', { class: 'btn', href: `#/blueprints/edit/${b.name}` }, 'Edit'),
+          h('button', { class: 'btn danger', onclick: () => deleteBlueprint(b) }, 'Delete')] : null)) }));
   const search = h('input', { type: 'text', placeholder: 'Find a blueprint or VM', 'aria-label': 'Find a blueprint or VM', style: 'max-width:260px', oninput: () => {
     for (const c of cards) c.el.hidden = !c.text.includes(search.value.trim().toLowerCase());
   } });
   render(
     pageHead('Blueprints', isAdmin() ? 'Labs that LabBuilder builds from scratch. Users only see the ones you grant them.'
-      : `Labs you can have built from scratch. You are using ${quota.used} of ${quota.max} lab slot(s).`, cards.length > 6 ? search : null),
+      : `Labs you can have built from scratch. You are using ${quota.used} of ${quota.max} lab slot(s).`, cards.length > 6 ? search : null,
+      isAdmin() && available ? h('a', { class: 'btn primary', href: '#/blueprints/new' }, 'New custom lab') : null),
     cards.length ? h('div', { class: 'grid' }, cards.map((c) => c.el))
       : h('div', { class: 'card empty' }, h('h2', {}, 'Nothing here yet'), h('p', {}, !available ? 'LabBuilder is not set up for this portal.'
         : isAdmin() ? 'No blueprints were found in LabBuilder.' : 'Ask an administrator to give you access to a blueprint.')));
+}
+
+async function deleteBlueprint(b) {
+  if (!await confirmBox('Delete custom lab', `Delete the blueprint ${b.name}? Nobody can build it any more. Labs already built from it stay.`, 'Delete', true)) return;
+  try { await api(`/api/custom-blueprints/${b.name}`, { method: 'DELETE' }); toast(`Deleted ${b.name}`); route(); }
+  catch (e) { toast(e.message, true); }
+}
+
+// admin: put a lab together from parts. It is saved as a blueprint (the runner checks it, see linux/composer.py).
+async function viewComposer(name) {
+  const [opts, { blueprints }, inv] = await Promise.all([api('/api/composer'), api('/api/blueprints'), api('/api/inventory')]);
+  const normal = (sizes) => Object.fromEntries(Object.entries(sizes).map(([k, v]) => [k, v[1]]));
+  let spec = { name: 'lab_', net2: false, dc: { version: opts.windows[0][0] }, jump: { version: opts.windows[0][0], ...normal(opts.jumpSizes) }, objects: [] };
+  if (name) {
+    const b = blueprints.find((x) => x.name === name && x.custom);
+    if (!b) { render(errorBox('Custom lab not found.')); return; }
+    spec = structuredClone(b.custom);
+  }
+  const version = (o, versions, host) => {
+    if (!versions.some(([v]) => v === o.version)) o.version = '';   // its installer is gone
+    const sel = h('select', { 'aria-label': `Version of ${host}`, onchange: () => { o.version = sel.value; } },
+      o.version ? null : h('option', { value: '' }, 'Pick a version'), versions.map(([v, l]) => h('option', { value: v }, l)));
+    sel.value = o.version;
+    return sel;
+  };
+  const size = (o, key, sizes, host, label) => sizes[key] ? h('input', { type: 'number', min: sizes[key][0], max: sizes[key][2], value: o[key], 'aria-label': `${label} of ${host}`,
+    oninput: (e) => { o[key] = e.target.valueAsNumber; total(); } }) : h('span', { class: 'muted' }, '—');
+  const flag = (o, key, label, host) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!o[key], 'aria-label': `${label}: ${host}`, onchange: (e) => { o[key] = e.target.checked; } }), label);
+  const row = (what, nameCell, o, versions, sizes, host, extra, remove) => h('tr', {}, h('td', {}, what), h('td', {}, nameCell),
+    h('td', {}, versions ? version(o, versions, host) : h('span', { class: 'muted' }, '—')),
+    h('td', {}, size(o, 'memoryGB', sizes, host, 'Memory')), h('td', {}, size(o, 'cpus', sizes, host, 'CPUs')), h('td', {}, size(o, 'diskGB', sizes, host, 'Disk')),
+    h('td', {}, extra), h('td', {}, remove));
+  const rows = h('tbody'), sum = h('p', { class: 'muted' }), problem = h('div', { class: 'error-text', role: 'alert' });
+  const total = () => {
+    const need = opts.fixedGB + [spec.jump, ...spec.objects].reduce((n, o) => n + (o.memoryGB || (o.type && opts.types[o.type].fixedGB) || 0), 0);
+    const c = inv.capacity;
+    sum.textContent = `${3 + spec.objects.length} VMs, ${need} GB memory.${c ? ` ${Math.max(Math.floor(c.memTotalGB - c.memUsedGB), 0)} GB is free now.` : ''}`;
+  };
+  const draw = () => {
+    rows.replaceChildren(
+      row('Firewall (pfSense)', 'gateway', {}, null, {}, 'gateway', 'Always included'),
+      row('Domain controller', 'dc01', spec.dc, opts.windows, {}, 'dc01', 'Always included'),
+      row('Jump server', 'jump01', spec.jump, opts.windows, opts.jumpSizes, 'jump01', 'Always included'),
+      ...spec.objects.map((o) => {
+        const t = opts.types[o.type];
+        return row(t.label, h('input', { type: 'text', value: o.name, maxlength: 15, spellcheck: 'false', autocomplete: 'off', 'aria-label': `Name of ${t.label}`, oninput: (e) => { o.name = e.target.value.trim(); } }),
+          o, t.versions, t.sizes, o.name,
+          [o.type === 'windows' ? flag(o, 'joinDomain', 'Join the domain', o.name) : null,
+            spec.net2 && ['windows', 'linux', 'esx'].includes(o.type) ? flag(o, 'net2', 'Second network', o.name) : null],
+          h('button', { class: 'btn small', 'aria-label': `Remove ${o.name}`, onclick: () => { spec.objects.splice(spec.objects.indexOf(o), 1); draw(); } }, 'Remove'));
+      }));
+    adds.replaceChildren(...Object.entries(opts.types).map(([type, t]) => {
+      const full = spec.objects.filter((o) => o.type === type).length >= t.max;
+      return h('button', { class: 'btn', disabled: full || !t.versions.length, title: !t.versions.length ? 'No installer for this in LabBuilder' : full ? `${t.max} at most` : '', onclick: () => {
+        let n = 1;
+        while (spec.objects.some((o) => o.name === t.name + n)) n++;
+        spec.objects.push({ type, name: t.name + n, version: t.versions[0][0], ...normal(t.sizes), ...(type === 'windows' ? { joinDomain: true } : {}) });
+        draw();
+      } }, `+ ${t.label}`);
+    }));
+    total();
+  };
+  const adds = h('div', { class: 'toolbar' });
+  const nameInput = h('input', { type: 'text', value: spec.name, maxlength: 28, disabled: !!name, spellcheck: 'false', autocomplete: 'off', oninput: () => { spec.name = nameInput.value.trim(); } });
+  const save = h('button', { class: 'btn primary', onclick: async () => {
+    problem.textContent = ''; save.disabled = true; save.textContent = 'Saving…';
+    try {
+      await api('/api/custom-blueprints', { method: 'POST', body: { spec, replace: !!name } });
+      toast(`Saved ${spec.name}`); go('#/blueprints');
+    } catch (e) { problem.textContent = e.message; save.disabled = false; save.textContent = 'Save'; }
+  } }, 'Save');
+  draw();
+  render(
+    pageHead(name ? `Edit ${name}` : 'New custom lab', 'It is saved as a blueprint that only admins see, until you grant it to a user.'
+      + (name ? ' Labs already built from it do not change.' : '')),
+    h('div', { class: 'card pad' },
+      h('label', { class: 'field', style: 'max-width:340px' }, h('span', {}, 'Name'), nameInput),
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: spec.net2, onchange: (e) => { spec.net2 = e.target.checked; draw(); } }), 'Add a second network (192.168.10.0/24)')),
+    h('div', { class: 'section card table-wrap' }, h('table', { class: 'composer' }, h('thead', {}, h('tr', {}, ['Object', 'Name', 'Version', 'Memory (GB)', 'CPUs', 'Disk (GB)', 'Options', ''].map((x) => h('th', {}, x)))), rows)),
+    h('div', { class: 'section' }, h('h2', {}, 'Add an object'), adds, sum, problem,
+      h('div', { class: 'toolbar' }, save, h('a', { class: 'btn', href: '#/blueprints' }, 'Cancel'))));
 }
 
 async function buildLab(b) {

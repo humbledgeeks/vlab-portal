@@ -8,10 +8,16 @@ request, runs LabBuilder's "make prep", "make build" and "make post", and writes
     status.json    state, current step and result
     progress.log   steps and play names only; safe to show to the lab's owner
     full.log       all Ansible output. It can contain passwords: the portal shows it to admins only
-It also publishes the list of blueprints (builds/blueprints.json), again whenever they change.
+
+"builder.py --blueprints" is a service of its own, so that it doesn't wait for a build. It publishes the list of
+blueprints (builds/blueprints.json) whenever they change, and saves or removes the custom blueprints that admins put
+together in the portal (linux/composer.py), in LabBuilder's inventories/priv/:
+    data/blueprint-requests/<id>.json    {"action": "save", "spec": {...}, "replace": false} or {"action": "delete", "name": "lab_x"}
+    builds/blueprint-results/<id>.json   {"ok": true} or {"error": "..."}
 
 builds/ is mounted read-only in the container, and nothing in a request is trusted: the container must
-not be able to run or overwrite anything on the host beyond building an existing blueprint.
+not be able to run or overwrite anything on the host beyond building an existing blueprint and changing the
+custom ones.
 
 To stop a running build:  systemctl --user stop vlab-portal-builder
 """
@@ -27,12 +33,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import composer
+
 ROOT = Path(__file__).resolve().parent.parent
 REQUESTS = ROOT / "data" / "build-requests"
+BLUEPRINT_REQUESTS = ROOT / "data" / "blueprint-requests"
 BUILDS = ROOT / "builds"
 LABBUILDER = Path(os.environ.get("LABBUILDER_DIR", Path.home() / "LabBuilder")).resolve()
 LAB_NAME = re.compile(r"lab_[A-Za-z0-9][A-Za-z0-9_.-]{0,60}")
 BUILD_ID = re.compile(r"\d+-[0-9a-f]{8}")   # the portal's job id and a random part
+REQUEST_ID = re.compile(r"[0-9a-f]{16}")
 STEPS = ("prep", "build", "post")
 
 
@@ -142,9 +152,8 @@ def fingerprint(*files):
 
 
 def publish_blueprints():
-    """builds/blueprints.json: the blueprints the portal offers; builds/diagrams/: LabBuilder's pictures of them.
-    A blueprint without a picture gets one from LabBuilder's "make diagram".
-    Returns whether the list changed."""
+    """builds/blueprints.json: the blueprints the portal offers; builds/composer.json: what a custom one can have.
+    Returns the blueprints' names and whether the list changed."""
     out = BUILDS / "blueprints.json"
     try:
         known = {b["name"]: b for b in json.loads(out.read_text())}
@@ -157,22 +166,29 @@ def publish_blueprints():
 
     def entry(name):
         path, lab = paths[name], "lab_b0_check"
+        custom = custom_spec(path)
         key = fingerprint(path, *common)
         info = known.get(name, {})
         if info.get("key") != key:   # reading one takes a second or two; most have not changed
             try:
                 info = inspect(path, lab)
             except BuildError as e:
-                return {"name": name, "key": None, "vms": [], "problem": str(e)}
+                return {"name": name, "key": None, "vms": [], "problem": str(e), "custom": custom}
         return {"name": name, "key": key, "names": info["names"], "files": info["files"], "vms": info["vms"],
-                "problem": problem(info, lab)}
+                "problem": problem(info, lab), "custom": custom}
 
     with ThreadPoolExecutor(4) as pool:
         blueprints = list(pool.map(entry, sorted(paths)))
     write_json(out, blueprints)
+    write_json(BUILDS / "composer.json", composer.options(LABBUILDER))
+    return list(paths), blueprints != list(known.values())
+
+
+def publish_diagrams(names):
+    """builds/diagrams/: LabBuilder's pictures of the blueprints. One without a picture gets it from "make diagram"."""
     diagrams = BUILDS / "diagrams"
     diagrams.mkdir(exist_ok=True)
-    for name in paths:
+    for name in names:
         src, dst = LABBUILDER / "diagrams" / f"{name}.png", diagrams / f"{name}.png"
         if not src.is_file():
             try:   # the name matches LAB_NAME, so it is safe in the shell line make runs
@@ -182,7 +198,81 @@ def publish_blueprints():
                 print(f"{name}: drawing the diagram took too long", file=sys.stderr)
         if src.is_file() and (not dst.exists() or dst.stat().st_mtime < src.stat().st_mtime):
             shutil.copyfile(src, dst)   # not copy2: the container can't read a file with the original's SELinux label
-    return blueprints != list(known.values())
+
+
+def custom_path(name):
+    return LABBUILDER / "inventories" / "priv" / f"{name}.yml"
+
+
+def custom_spec(path):
+    """The spec of a blueprint made in the portal; None for LabBuilder's own and the ones made by hand."""
+    return composer.read_spec(path) if path == custom_path(path.stem) and not path.is_symlink() else None
+
+
+def change_blueprint(req):
+    """Saves or removes a custom blueprint. Never touches any other."""
+    if not isinstance(req, dict) or req.get("action") not in ("save", "delete"):
+        raise composer.SpecError("The request is not valid.")
+    saving = req["action"] == "save"
+    spec = composer.validate(req.get("spec"), composer.options(LABBUILDER)) if saving else None
+    name = spec["name"] if saving else req.get("name")
+    if not isinstance(name, str) or not composer.NAME.fullmatch(name):
+        raise composer.SpecError("The blueprint name is not valid.")
+    path = custom_path(name)
+    pictures = [LABBUILDER / "diagrams" / f"{name}.{ext}" for ext in ("png", "drawio")]
+    exists = custom_spec(path) is not None
+    if exists:
+        if saving and req.get("replace") is not True:
+            raise composer.SpecError(f"There already is a custom lab named {name}.")
+    elif not saving or req.get("replace") is True:
+        raise composer.SpecError(f"There is no custom lab named {name}.")
+    elif any(p.exists() or p.is_symlink() for p in (path, LABBUILDER / "inventories" / f"{name}.yml", *pictures)):
+        raise composer.SpecError(f"LabBuilder already uses the name {name}. Pick another one.")
+    if saving:
+        path.parent.mkdir(exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(composer.text(spec))
+        tmp.replace(path)
+    else:
+        path.unlink()
+    for p in (*pictures, BUILDS / "diagrams" / f"{name}.png"):   # the old pictures; a new one is drawn next
+        p.unlink(missing_ok=True)
+
+
+def blueprint_requests():
+    """Carries out the waiting requests. Returns {result file: result}; the portal gets them once the list is up to date."""
+    results = {}
+    for path in sorted(BLUEPRINT_REQUESTS.glob("*.json")):
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as f:
+                req = json.loads(f.read(65536))
+            change_blueprint(req)
+            result = {"ok": True}
+        except composer.SpecError as e:
+            result = {"error": str(e)}
+        except (OSError, ValueError) as e:
+            print(f"{path.name}: {type(e).__name__}: {e}", file=sys.stderr)
+            result = {"error": "LabBuilder's blueprint could not be changed. See journalctl --user -u vlab-portal-blueprints"}
+        path.unlink()
+        if REQUEST_ID.fullmatch(path.stem):
+            results[BUILDS / "blueprint-results" / path.name] = result
+    return results
+
+
+def blueprints_main():
+    for folder in (BLUEPRINT_REQUESTS, BUILDS / "blueprint-results"):
+        folder.mkdir(parents=True, exist_ok=True)
+    for old in (BUILDS / "blueprint-results").glob("*.json"):
+        if old.stat().st_mtime < time.time() - 3600:
+            old.unlink()
+    while True:   # again after a change: one made meanwhile doesn't start this service
+        results = blueprint_requests()
+        names, changed = publish_blueprints()
+        for file, result in results.items():
+            write_json(file, result)
+        publish_diagrams(names)
+        if not changed and not any(BLUEPRINT_REQUESTS.glob("*.json")):
+            break
 
 
 def run_step(build, step, blueprint, lab):
@@ -271,9 +361,12 @@ def main():
             handle(path)
         else:
             path.unlink()   # not one of the portal's, or already built
-    while publish_blueprints():   # again after a change: one made meanwhile doesn't start this service
-        pass
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--blueprints"]:
+        os.umask(0o077)
+        BUILDS.mkdir(exist_ok=True)
+        blueprints_main()
+    else:
+        main()

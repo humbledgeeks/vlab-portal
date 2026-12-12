@@ -10,8 +10,8 @@ UNIT="$HOME/.config/containers/systemd/vlab-portal.container"
 if [[ -f "$UNIT" ]] && grep -q "Volume=$ROOT/data:" "$UNIT"; then
   systemctl --user stop vlab-portal.service 2>/dev/null || true
   systemctl --user disable -q --now vlab-portal-diagrams.path 2>/dev/null || true
-  systemctl --user disable -q --now vlab-portal-builder.path vlab-portal-builder.service 2>/dev/null || true
-  rm -f "$UNIT" "$HOME/.config/systemd/user"/vlab-portal-{diagrams,builder}.{path,service}
+  systemctl --user disable -q --now vlab-portal-{builder,blueprints}.{path,service} 2>/dev/null || true
+  rm -f "$UNIT" "$HOME/.config/systemd/user"/vlab-portal-{diagrams,builder,blueprints}.{path,service}
   systemctl --user daemon-reload
   systemctl --user reset-failed vlab-portal.service 2>/dev/null || true
   echo 'Removed the vlab-portal service.'

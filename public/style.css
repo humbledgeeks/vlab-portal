@@ -137,6 +137,10 @@ label.field > span { display: block; font-size: 13px; font-weight: 600; color: v
 
 /* tables */
 .table-wrap { overflow-x: auto; }
+.composer td { padding: 8px 10px; white-space: nowrap; }
+.composer input[type=text] { width: 150px; }
+.composer input[type=number] { width: 84px; }
+.composer select { width: auto; min-width: 190px; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th { text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); font-weight: 600; padding: 10px 14px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 td { padding: 12px 14px; border-bottom: 1px solid var(--border); vertical-align: middle; }

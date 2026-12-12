@@ -371,9 +371,34 @@ app.get('/api/blueprints', auth.requireUser, (req, res) => {
       name: b.name, description: desc[b.name] || '', hasDiagram: !!builds.diagramPath(b.name),
       vms: b.vms.map((vm) => ({ name: vm.name, type: vm.type })), memoryGB: builds.memoryGB(b),
       problem: b.problem && !isAdmin(req) ? "This lab can't be built right now. Ask an administrator." : b.problem,
+      ...(isAdmin(req) && b.custom ? { custom: b.custom } : {}),
     })),
   });
 });
+
+// Custom labs: blueprints an admin puts together in the portal. The runner checks what they ask for.
+app.get('/api/composer', auth.requireUser, auth.requireAdmin, (req, res) => {
+  const options = builds.composerOptions();
+  if (!options) return res.status(503).json({ error: 'LabBuilder is not set up for custom labs on this portal.' });
+  res.json(options);
+});
+async function changeBlueprint(req, res, name, request, action) {
+  if (!builds.composerOptions()) return res.status(503).json({ error: 'LabBuilder is not set up for custom labs on this portal.' });
+  if (builds.building(name)) return res.status(409).json({ error: `A lab is being built from ${name}. Try again when it's done.` });
+  const r = await builds.changeBlueprint(request);
+  if (r.error) return res.status(409).json({ error: r.error });
+  // a later blueprint of the same name must be granted again
+  if (request.action === 'delete') db.prepare('DELETE FROM blueprint_grants WHERE blueprint = ?').run(name);
+  audit(req, action, name, {});
+  res.json({ ok: true });
+}
+app.post('/api/custom-blueprints', auth.requireUser, auth.requireAdmin, (req, res) => {
+  const { spec, replace } = req.body || {};
+  const name = spec && typeof spec.name === 'string' ? spec.name : '';
+  return changeBlueprint(req, res, name, { action: 'save', spec, replace: replace === true }, replace === true ? 'blueprint.edit' : 'blueprint.create');
+});
+app.delete('/api/custom-blueprints/:name', auth.requireUser, auth.requireAdmin, (req, res) =>
+  changeBlueprint(req, res, req.params.name, { action: 'delete', name: req.params.name }, 'blueprint.delete'));
 
 app.post('/api/builds', auth.requireUser, (req, res) => {
   const { blueprint } = req.body || {};
