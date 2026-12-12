@@ -14,7 +14,8 @@ HOST = re.compile(r"[a-z][a-z0-9-]{0,13}[a-z0-9]")   # 15 at most: a Windows com
 DOMAIN = "lab.test"
 # names LabBuilder's inventory uses itself
 RESERVED = {"all", "ungrouped", "localhost", "pfsense", "dc", "winservers", "centos", "ubuntu", "esx", "nestedesx", "vcenter", "vsims",
-            "gateway", "dc01", "jump01"}
+            "gateway", "dc01", "jump01",
+            "on", "off", "yes", "no", "true", "false", "null"}   # not names in YAML
 
 WINDOWS = [["Server2025eval", "Windows Server 2025"], ["Server2022eval", "Windows Server 2022"], ["Server2019eval", "Windows Server 2019"]]
 LINUX = [["alma-9", "AlmaLinux 9"], ["rocky-9", "Rocky Linux 9"], ["rhel-9", "RHEL 9"], ["rhel-8", "RHEL 8"]]

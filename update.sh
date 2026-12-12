@@ -15,7 +15,7 @@ podman build -t vlab-portal . > logs/build.log 2>&1 || { tail -20 logs/build.log
 
 echo '==> Stopping the portal and backing up data/portal.db'
 systemctl --user stop vlab-portal.service 2>/dev/null || true
-if [[ -f data/portal.db ]]; then cp -p data/portal.db "data/portal-$(date +%Y%m%d-%H%M%S).db.bak"; fi
+if [[ -f data/portal.db ]]; then cp -pP --remove-destination data/portal.db "data/portal-$(date +%Y%m%d-%H%M%S).db.bak"; fi
 
 echo '==> Starting the portal'
 systemctl --user start vlab-portal.service

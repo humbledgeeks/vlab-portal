@@ -508,7 +508,7 @@ Stop-ScheduledTask 'vLab Portal'; Start-ScheduledTask 'vLab Portal'
 * **HTTP only**: the portal serves plain HTTP. Beyond a trusted lab network, put it behind a TLS reverse proxy and set `secureCookies: true`. Do the same for Guacamole.
 * **Stored secrets**: the default jumphost RDP password is stored in `config.json`, which is ACL-protected. The Guacamole JSON key works like a master key for lab desktops, so keep `config.json` and `~/guacamole/guacamole.env` private.
 * **Saved logins on Linux**: the vCenter and ONTAP logins in `data/` are not encrypted there (see [Linux (container)](#linux-container)). Treat the host as an admin machine and keep other users off the portal's account.
-* **LabBuilder builds**: the portal's container can't read LabBuilder or its secrets. The services on the host accept only a blueprint and a lab name, or a custom lab made of known parts, and check both again themselves. A blueprint can run commands on the host, so only people you trust should be able to change files in LabBuilder's `inventories/`.
+* **LabBuilder builds**: the portal's container has no access to LabBuilder's files. It can read the build logs, though, and LabBuilder's output can contain passwords. Delete old folders in `builds/` you no longer need. The services on the host accept only a blueprint and a lab name, or a custom lab made of known parts, and check both again themselves. A blueprint can run commands on the host, so only people you trust should be able to change files in LabBuilder's `inventories/`.
 
 ## Troubleshooting
 

@@ -167,7 +167,10 @@ app.post('/api/inventory/refresh', auth.requireUser, auth.requireAdmin, (req, re
 });
 
 app.get('/api/diagram/:template', auth.requireUser, (req, res) => {
-  const p = builds.diagramPath(req.params.template);
+  const name = req.params.template;
+  const allowed = isAdmin(req) || userGrants(req.user.id).includes(name) || buildable(req).some((b) => b.name === name)
+    || db.prepare('SELECT 1 FROM labs WHERE owner_id = ? AND template = ?').get(req.user.id, name);
+  const p = allowed && builds.diagramPath(name);
   if (!p) return res.status(404).end();
   res.set('Cache-Control', 'private, no-cache');   // revalidate (ETag) so an uploaded diagram shows at once
   res.sendFile(p);
@@ -382,13 +385,17 @@ app.get('/api/composer', auth.requireUser, auth.requireAdmin, (req, res) => {
   if (!options) return res.status(503).json({ error: 'LabBuilder is not set up for custom labs on this portal.' });
   res.json(options);
 });
+const changing = new Set();   // blueprints being saved or deleted: not to be built meanwhile
 async function changeBlueprint(req, res, name, request, action) {
   if (!builds.composerOptions()) return res.status(503).json({ error: 'LabBuilder is not set up for custom labs on this portal.' });
   if (builds.building(name)) return res.status(409).json({ error: `A lab is being built from ${name}. Try again when it's done.` });
-  const r = await builds.changeBlueprint(request);
+  if (changing.has(name)) return res.status(409).json({ error: `${name} is already being changed.` });
+  changing.add(name);
+  let r;
+  try { r = await builds.changeBlueprint(request); } finally { changing.delete(name); }
   if (r.error) return res.status(409).json({ error: r.error });
-  // a later blueprint of the same name must be granted again
-  if (request.action === 'delete') db.prepare('DELETE FROM blueprint_grants WHERE blueprint = ?').run(name);
+  // a new blueprint must be granted, also when an earlier one had the same name
+  if (!request.replace) db.prepare('DELETE FROM blueprint_grants WHERE blueprint = ?').run(name);
   audit(req, action, name, {});
   res.json({ ok: true });
 }
@@ -406,6 +413,7 @@ app.post('/api/builds', auth.requireUser, (req, res) => {
   const b = buildable(req).find((x) => x.name === blueprint);
   if (!b) return res.status(403).json({ error: 'There is no such blueprint, or you do not have access to it.' });
   if (b.problem) return res.status(409).json({ error: isAdmin(req) ? b.problem : "This lab can't be built right now. Ask an administrator." });
+  if (changing.has(blueprint)) return res.status(409).json({ error: 'This blueprint is being changed. Try again in a moment.' });
   const refused = overLimit(req) || builds.noRoom(b);
   if (refused) return res.status(409).json({ error: refused });
   const lab = vlab.nextBuildName(blueprint, req.user.username);
@@ -570,6 +578,7 @@ app.put('/api/labs/:name/owner', auth.requireUser, auth.requireAdmin, (req, res)
   const uid = req.body && req.body.userId ? parseInt(req.body.userId, 10) : null;
   const target = uid ? db.prepare('SELECT username FROM users WHERE id = ?').get(uid) : null;
   if (uid && !target) return res.status(404).json({ error: 'No such user.' });
+  if (beingDeleted(name)) return res.status(409).json({ error: 'This lab is being deleted.' });
   if (uid !== labRow(name).owner_id) {
     db.prepare('UPDATE labs SET owner_id = ? WHERE name = ?').run(uid, name);
     expiry.restartClock(name);
@@ -584,6 +593,7 @@ app.put('/api/labs/:name/owner', auth.requireUser, auth.requireAdmin, (req, res)
 function newNameProblem(newName, current) {
   if (!vlab.isLabName(newName)) return 'Use lab_ followed by letters, digits, dot, dash or underscore (up to 64 characters).';
   if (newName === current) return 'That is already its name.';
+  if (/^lab_b\d+_/.test(newName)) return 'Names like lab_b1001_… are kept for labs that the portal builds.';
   const inv = vlab.inventory();
   const copies = new Set([...inv.instances.map((i) => i.name), ...db.prepare('SELECT name FROM labs').all().map((r) => r.name)]);
   const all = new Set([...copies, ...inv.templates.map((t) => t.name)]);

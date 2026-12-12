@@ -17,7 +17,8 @@ while IFS= read -r name; do
   [[ -f "$LB/inventories/$name.yml" || -f "$LB/inventories/priv/$name.yml" ]] || continue
   make -C "$LB" --no-print-directory diagram "$name" </dev/null || true
   if [[ -f "$LB/diagrams/$name.png" ]]; then
-    cp "$LB/diagrams/$name.png" "$ROOT/catalog/$name.png.tmp" && mv "$ROOT/catalog/$name.png.tmp" "$ROOT/catalog/$name.png" \
+    # by way of builds/, which the container can't write to: it could make the copy follow a link to another file
+    tmp="$(mktemp "$ROOT/builds/.diagram.XXXXXX")" && cp "$LB/diagrams/$name.png" "$tmp" && mv -T "$tmp" "$ROOT/catalog/$name.png" \
       && echo "$name: diagram taken from LabBuilder"
   else
     echo "$name: LabBuilder could not draw a diagram" >&2

@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -42,6 +43,7 @@ BUILDS = ROOT / "builds"
 LABBUILDER = Path(os.environ.get("LABBUILDER_DIR", Path.home() / "LabBuilder")).resolve()
 LAB_NAME = re.compile(r"lab_[A-Za-z0-9][A-Za-z0-9_.-]{0,60}")
 BUILD_ID = re.compile(r"\d+-[0-9a-f]{8}")   # the portal's job id and a random part
+BUILT_NAME = re.compile(r"lab_b\d+_[A-Za-z0-9_.-]+")   # the names the portal gives to new builds
 REQUEST_ID = re.compile(r"[0-9a-f]{16}")
 STEPS = ("prep", "build", "post")
 
@@ -80,17 +82,50 @@ class Build:
         self.save(state=state, finishedAt=now())
 
 
-def read_request(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd) as f:
+class Inbox:
+    """A folder of requests that the container can write to. It could put a link in place of the folder or a file, to have
+    this script read or remove something else on the host. So everything goes through the folder as it was opened."""
+    def __init__(self, folder):
+        if folder.is_symlink():
+            folder.unlink()
+        folder.mkdir(parents=True, exist_ok=True)
+        self.fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+    def names(self):
+        return sorted(n for n in os.listdir(self.fd) if n.endswith(".json"))
+
+    def read(self, name, limit):
+        """The request as JSON. Raises OSError or ValueError."""
+        # O_NONBLOCK: opening a pipe would wait forever
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise ValueError("not a file")
+            try:
+                return json.loads(f.read(limit))
+            except RecursionError:
+                raise ValueError("nested too deeply")
+
+    def remove(self, name):
         try:
-            req = json.loads(f.read(4096))
-            blueprint, lab = req["blueprint"], req["lab"]
-        except (ValueError, KeyError, TypeError):
-            raise BuildError("The build request is not valid.")
-    for name in (blueprint, lab):
-        if not isinstance(name, str) or not LAB_NAME.fullmatch(name):
+            os.unlink(name, dir_fd=self.fd)
+        except FileNotFoundError:
+            pass
+        except OSError:   # a folder; under another name it no longer starts this script
+            os.rename(name, f"{name}.{time.time_ns()}.ignored", src_dir_fd=self.fd, dst_dir_fd=self.fd)
+
+
+def read_request(inbox, name):
+    try:
+        req = inbox.read(name, 4096)
+        blueprint, lab = req["blueprint"], req["lab"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise BuildError("The build request is not valid.")
+    for n in (blueprint, lab):
+        if not isinstance(n, str) or not LAB_NAME.fullmatch(n):
             raise BuildError("The build request has an invalid lab or blueprint name.")
+    # never build over a lab that exists
+    if not BUILT_NAME.fullmatch(lab) or any(json.loads(f.read_text()).get("lab") == lab for f in BUILDS.glob("*/status.json")):
+        raise BuildError(f"{lab} is not a name for a new lab.")
     return blueprint, lab
 
 
@@ -241,39 +276,37 @@ def change_blueprint(req):
         p.unlink(missing_ok=True)
 
 
-def blueprint_requests():
+def blueprint_requests(inbox):
     """Carries out the waiting requests. Returns {result file: result}; the portal gets them once the list is up to date."""
     results = {}
-    for path in sorted(BLUEPRINT_REQUESTS.glob("*.json")):
+    for name in inbox.names():
         try:
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as f:
-                req = json.loads(f.read(65536))
-            change_blueprint(req)
+            change_blueprint(inbox.read(name, 65536))
             result = {"ok": True}
         except composer.SpecError as e:
             result = {"error": str(e)}
         except (OSError, ValueError) as e:
-            print(f"{path.name}: {type(e).__name__}: {e}", file=sys.stderr)
+            print(f"{name!r}: {type(e).__name__}: {e}", file=sys.stderr)
             result = {"error": "LabBuilder's blueprint could not be changed. See journalctl --user -u vlab-portal-blueprints"}
-        path.unlink()
-        if REQUEST_ID.fullmatch(path.stem):
-            results[BUILDS / "blueprint-results" / path.name] = result
+        inbox.remove(name)
+        if REQUEST_ID.fullmatch(name[:-5]):
+            results[BUILDS / "blueprint-results" / name] = result
     return results
 
 
 def blueprints_main():
-    for folder in (BLUEPRINT_REQUESTS, BUILDS / "blueprint-results"):
-        folder.mkdir(parents=True, exist_ok=True)
+    inbox = Inbox(BLUEPRINT_REQUESTS)
+    (BUILDS / "blueprint-results").mkdir(exist_ok=True)
     for old in (BUILDS / "blueprint-results").glob("*.json"):
         if old.stat().st_mtime < time.time() - 3600:
             old.unlink()
     while True:   # again after a change: one made meanwhile doesn't start this service
-        results = blueprint_requests()
+        results = blueprint_requests(inbox)
         names, changed = publish_blueprints()
         for file, result in results.items():
             write_json(file, result)
         publish_diagrams(names)
-        if not changed and not any(BLUEPRINT_REQUESTS.glob("*.json")):
+        if not changed and not inbox.names():
             break
 
 
@@ -304,7 +337,7 @@ def run_step(build, step, blueprint, lab):
 
 def remove_work_files(lab):
     """What LabBuilder leaves on this host per VM: answer files with passwords, and ISOs made for one VM."""
-    if not re.fullmatch(r"lab_b\d+_[A-Za-z0-9_.-]+", lab):
+    if not BUILT_NAME.fullmatch(lab):
         return
     for folder in (LABBUILDER / "files", *LABBUILDER.glob("roles/*/files")):
         for p in folder.glob(f"{lab}_*"):
@@ -314,8 +347,8 @@ def remove_work_files(lab):
                 p.unlink(missing_ok=True)
 
 
-def handle(path):
-    build = Build(path.stem)
+def handle(inbox, name):
+    build = Build(name[:-5])
 
     def stopped(*_):
         build.finish("failed", "The build was stopped. Parts of the lab may exist.")
@@ -323,8 +356,8 @@ def handle(path):
     before = signal.signal(signal.SIGTERM, stopped)
     lab = ""
     try:
-        blueprint, lab = read_request(path)
-        path.unlink()
+        blueprint, lab = read_request(inbox, name)
+        inbox.remove(name)
         build.save(lab=lab)
         build.progress(f"Building {lab} from {blueprint}")
         check(find_blueprint(blueprint), lab)
@@ -339,12 +372,12 @@ def handle(path):
     finally:   # also when stopped: sys.exit() passes through here
         signal.signal(signal.SIGTERM, before)
         remove_work_files(lab)
-        path.unlink(missing_ok=True)
+        inbox.remove(name)
 
 
 def main():
     os.umask(0o077)
-    REQUESTS.mkdir(parents=True, exist_ok=True)
+    inbox = Inbox(REQUESTS)
     BUILDS.mkdir(exist_ok=True)
     write_json(BUILDS / "runner.json", {"labbuilder": str(LABBUILDER)})   # tells the portal builds are available
     # builds cut off by a host restart or a crash
@@ -355,14 +388,12 @@ def main():
                 log.write(f"[{now()}] The build was interrupted. Parts of the lab may exist.\n")
             write_json(f, {**status, "state": "failed", "finishedAt": now()})
             remove_work_files(status.get("lab", ""))
-    while True:
-        path = next(REQUESTS.glob("*.json"), None)
-        if not path:
-            break
-        if BUILD_ID.fullmatch(path.stem) and not (BUILDS / path.stem).exists():
-            handle(path)
+    while names := inbox.names():
+        name = names[0]
+        if BUILD_ID.fullmatch(name[:-5]) and not (BUILDS / name[:-5]).exists():
+            handle(inbox, name)
         else:
-            path.unlink()   # not one of the portal's, or already built
+            inbox.remove(name)   # not one of the portal's, or already built
 
 
 if __name__ == "__main__":
