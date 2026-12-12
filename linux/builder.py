@@ -143,6 +143,7 @@ def fingerprint(*files):
 
 def publish_blueprints():
     """builds/blueprints.json: the blueprints the portal offers; builds/diagrams/: LabBuilder's pictures of them.
+    A blueprint without a picture gets one from LabBuilder's "make diagram".
     Returns whether the list changed."""
     out = BUILDS / "blueprints.json"
     try:
@@ -173,6 +174,12 @@ def publish_blueprints():
     diagrams.mkdir(exist_ok=True)
     for name in paths:
         src, dst = LABBUILDER / "diagrams" / f"{name}.png", diagrams / f"{name}.png"
+        if not src.is_file():
+            try:   # the name matches LAB_NAME, so it is safe in the shell line make runs
+                subprocess.run(["make", "--no-print-directory", "diagram", name], cwd=LABBUILDER, env=environment(),
+                               stdin=subprocess.DEVNULL, timeout=180)
+            except subprocess.TimeoutExpired:
+                print(f"{name}: drawing the diagram took too long", file=sys.stderr)
         if src.is_file() and (not dst.exists() or dst.stat().st_mtime < src.stat().st_mtime):
             shutil.copy2(src, dst)
     return blueprints != list(known.values())
