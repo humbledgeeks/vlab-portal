@@ -201,6 +201,8 @@ def publish_blueprints():
         paths.update({p.stem: p for p in (LABBUILDER / folder).glob("lab_*.yml") if LAB_NAME.fullmatch(p.stem)})
     # LabBuilder runs these inside the lab they belong to; they are not labs of their own
     paths = {n: p for n, p in paths.items() if not n.endswith("_stage2") or custom_spec(p)}
+    # LabBuilder's own test lab, not one for the portal: it needs files most sites don't have
+    paths.pop("lab_test", None)
     common = [ROOT / "linux" / "blueprint-info.yml"] + [LABBUILDER / f for f in ("defaults/main.yml", "vars/main.yml", "vars/secrets.yml")]
 
     def entry(name):
