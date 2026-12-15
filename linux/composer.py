@@ -123,7 +123,7 @@ def validate(spec, opts):
 
 def blueprint(spec):
     """The LabBuilder inventory for a validated spec."""
-    lan, lan2 = "{{ lab_lan1_portgroup }}", "{{ lab_lan2_portgroup }}"
+    lan, lan2 = "{{ lab_networks.lan.portgroup }}", "{{ lab_networks.lan2.portgroup }}"
     ip = lambda n: f"192.168.0.{n}"
     sized = lambda o: {"vm_memory_mb": o["memoryGB"] * 1024, "vm_num_cpus": o["cpus"], "vm_disk_gb": o["diskGB"]}
     both = lambda o: {"ethernet_ports": {"eth0": lan, "eth1": lan2}} if o["net2"] else {}
@@ -131,7 +131,7 @@ def blueprint(spec):
 
     gateway = {
         "ip_address": ip(1), "rdp_jumphost": ip(20),
-        "interfaces": {"wan": "{{ lab_wan_portgroup }}", "lan": lan, **({"opt1": lan2} if spec["net2"] else {})},
+        "interfaces": {"wan": "{{ lab_networks.wan.portgroup }}", "lan": lan, **({"opt1": lan2} if spec["net2"] else {})},
         "lan": {"address": ip(1), "netmask_cidr": 24, "domain": DOMAIN, "dns_server": ip(11), "dhcp_start": ip(150), "dhcp_end": ip(200)}}
     if spec["net2"]:
         gateway["opt1"] = {"address": "192.168.10.1", "netmask_cidr": 24, "dhcp_start": "192.168.10.100", "dhcp_end": "192.168.10.200"}
@@ -168,9 +168,11 @@ def blueprint(spec):
     return {"all": {
         "vars": {
             "lab_name": spec["name"], "lab_prefix": "{{ lab_name }}_", "lab_password": "{{ default_lab_password }}",
-            "lab_vm_datastore": "{{ lab_name }}", "lab_wan_portgroup": "{{ vm_network }}", "lab_lan1_portgroup": "{{ lab_name }}_net1",
-            **({"lab_lan2_portgroup": "{{ lab_name }}_net2"} if spec["net2"] else {}),
-            "lab_lan1_netmask_cidr": "24", "lab_lan1_netmask": "255.255.255.0", "lab_lan1_gateway": ip(1), "lab_lan1_dns_ip": ip(11),
+            "lab_vm_datastore": "{{ lab_name }}",
+            "lab_networks": {
+                "wan": {"portgroup": "{{ vm_network }}"},
+                "lan": {"portgroup": "{{ lab_name }}_net1", "cidr": "192.168.0.0/24", "gateway": ip(1), "dns": [ip(11)]},
+                **({"lan2": {"portgroup": "{{ lab_name }}_net2"}} if spec["net2"] else {})},
             "lab_domain_name": DOMAIN, "lab_domain_controller": "dc01"},
         "children": {g: {"hosts": hosts} for g, hosts in groups.items()}}}
 
