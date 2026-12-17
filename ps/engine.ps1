@@ -32,11 +32,32 @@ Connect-Lab
 
 function Get-Vol([string]$name) { Get-NcVol -Name $name -Vserver $svm -ErrorAction SilentlyContinue }
 
-# Gives lab $to its own copy of every network that lab $from's VMs use: a private vSwitch for
-# "vSwitch backed" labs (trunked port groups), else port groups with free VLANs on the lab vSwitch.
+# Gives lab $to its own copy of every network that lab $from's VMs use: its own distributed switches for
+# a lab on its own distributed switch, a private vSwitch for "vSwitch backed" labs (trunked port groups),
+# else port groups with free VLANs on the lab vSwitch (distributed ones when vswitchType is distributed).
 function New-LabNetworks([string]$from, [string]$to, $srcVMs) {
-    $trunked = @($srcVMs | Get-VirtualPortGroup | Where-Object { $_.VLanId -eq 4095 })
-    if ($trunked.Count) {
+    $ownVds = (Get-LabVDNetworks $from).Switches
+    $srcNets = @($srcVMs | Get-NetworkAdapter | ForEach-Object NetworkName | Sort-Object -Unique)
+    $ownVds = @($ownVds | Where-Object { @($_ | Get-VDPortgroup | Where-Object { $srcNets -contains $_.Name }).Count })
+    $trunked = @($srcVMs | Get-VirtualPortGroup -Standard | Where-Object { $_.VLanId -eq 4095 })
+    if ($ownVds.Count) {
+        Say "$from has its own distributed switches: creating them for $to"
+        $first = $true
+        foreach ($vs in @($ownVds | Sort-Object Name)) {
+            $vsNew = if ($first) { $to } elseif ($vs.Name -like "$from*") { $to + $vs.Name.Substring($from.Length) } else { "${to}_$($vs.Name)" }
+            $first = $false
+            Say ":: distributed switch $($vs.Name) -> $vsNew"
+            $newVds = New-VDSwitch -Name $vsNew -Location (Get-LabCluster | Get-Datacenter) -NumUplinkPorts 1 -Mtu $vs.Mtu `
+                -Version $vs.Version -ContactName (Get-VDMark $to)
+            $null = Add-VDSwitchVMHost -VDSwitch $newVds -VMHost (Get-LabHosts)   # no uplinks: the copy's VMs share a host
+            foreach ($pg in @($vs | Get-VDPortgroup | Where-Object { -not $_.IsUplink } | Sort-Object Name)) {
+                $pgNew = if ($pg.Name -like "$from*") { $to + $pg.Name.Substring($from.Length) } else { "${to}_$($pg.Name)" }
+                $vlan = Get-VDVlan $pg
+                New-LabVDPortgroup $newVds $pgNew $vlan $to
+                Say "   port group $pgNew (VLAN $vlan)"
+            }
+        }
+    } elseif ($trunked.Count) {
         Say "$from uses trunked port groups: creating private vSwitches"
         $first = $true
         foreach ($vs in @($srcVMs | Where-Object { $_.Name -notlike '*gateway*' } | Get-VirtualSwitch | Sort-Object Name -Unique)) {
@@ -58,8 +79,9 @@ function New-LabNetworks([string]$from, [string]$to, $srcVMs) {
         $used = Get-UsedVlans
         $vlan = [int]$Cfg.vcenter.vlanBase
         $hosts = @(Get-LabHosts)
-        foreach ($pg in @($srcVMs | Get-VirtualPortGroup | Where-Object { $_.Name -like "$from*" } | Sort-Object Name -Unique)) {
-            $pgNew = $to + $pg.Name.Substring($from.Length)
+        $vds = if (Test-Distributed) { Get-VDSwitch -Name $Cfg.vcenter.vswitch }
+        foreach ($name in @($srcNets | Where-Object { $_ -like "$from*" })) {
+            $pgNew = $to + $name.Substring($from.Length)
             # a destroyed copy with the same name may have left this port group behind
             foreach ($stale in @(Get-PortGroupsLike $pgNew | Where-Object { $_.PortGroup.Name -eq $pgNew })) {
                 if (@($stale.Host | Get-VM | Get-NetworkAdapter | Where-Object NetworkName -eq $pgNew).Count) {
@@ -68,13 +90,21 @@ function New-LabNetworks([string]$from, [string]$to, $srcVMs) {
                 $stale.PortGroup | Remove-VirtualPortGroup -Confirm:$false
                 Say ":: removed stale port group $pgNew on $($stale.Host.Name)"
             }
+            foreach ($stale in @(Get-VDPortgroup -Name $pgNew -ErrorAction SilentlyContinue)) {
+                if (-not (Test-VDMarked $stale.Notes $to)) { throw "Distributed port group $pgNew already exists and was not made for $to." }
+                Remove-VDPortGroup -VDPortGroup $stale -Confirm:$false   # vCenter refuses while VMs are connected
+                Say ":: removed stale distributed port group $pgNew"
+            }
             do { $vlan++ } while ($used[$vlan])
             $used[$vlan] = $true
-            foreach ($h in $hosts) {
-                $vs = $h | Get-VirtualSwitch -Standard -Name $Cfg.vcenter.vswitch
-                $null = New-VirtualPortGroup -VirtualSwitch $vs -Name $pgNew -VLanId $vlan
+            if ($vds) { New-LabVDPortgroup $vds $pgNew $vlan $to }
+            else {
+                foreach ($h in $hosts) {
+                    $vs = $h | Get-VirtualSwitch -Standard -Name $Cfg.vcenter.vswitch
+                    $null = New-VirtualPortGroup -VirtualSwitch $vs -Name $pgNew -VLanId $vlan
+                }
             }
-            Say ":: $($pg.Name) -> $pgNew (VLAN $vlan)"
+            Say ":: $name -> $pgNew (VLAN $vlan)"
         }
     }
 }
@@ -190,6 +220,7 @@ switch ($Action) {
                 if (-not @($vs | Get-VirtualPortGroup).Count) { $vs | Remove-VirtualSwitch -Confirm:$false; Say ":: removed vSwitch $($vs.Name) on $($h.Name)" }
             }
         }
+        Remove-LabVDNetworks (Get-LabVDNetworks $Lab)
         Remove-LabVolume $Lab
         Say "Deleted FlexClone volume $Lab"
     }
@@ -213,6 +244,7 @@ switch ($Action) {
             $p.PortGroup | Remove-VirtualPortGroup -Confirm:$false
             Say ":: removed port group $($p.PortGroup.Name) on $($p.Host.Name)"
         }
+        Remove-LabVDNetworks $parts.VDNetworks
         if ($parts.ISOs.Count) {
             $files = Get-View (Get-View ServiceInstance).Content.FileManager
             $dc = (Get-LabCluster | Get-Datacenter).ExtensionData.MoRef
@@ -299,6 +331,19 @@ switch ($Action) {
             $pgNew = $NewName + $p.PortGroup.Name.Substring($Lab.Length)
             $null = Set-VirtualPortGroup -VirtualPortGroup $p.PortGroup -Name $pgNew
             Say ":: port group $($p.PortGroup.Name) -> $pgNew on $($p.Host.Name)"
+        }
+        # distributed switches and port groups can be renamed in place; their mark follows the name
+        $vd = Get-LabVDNetworks $Lab
+        $vdPortgroups = @($vd.Portgroups) + @($vd.Switches | Get-VDPortgroup | Where-Object { -not $_.IsUplink })
+        foreach ($pg in $vdPortgroups) {
+            $pgNew = if ($pg.Name.StartsWith($Lab)) { $NewName + $pg.Name.Substring($Lab.Length) } else { $pg.Name }
+            $null = Set-VDPortgroup -VDPortgroup $pg -Name $pgNew -Notes (Get-VDMark $NewName)
+            Say ":: distributed port group $($pg.Name) -> $pgNew"
+        }
+        foreach ($vds in $vd.Switches) {
+            $vsNew = if ($vds.Name.StartsWith($Lab)) { $NewName + $vds.Name.Substring($Lab.Length) } else { $vds.Name }
+            $null = Set-VDSwitch -VDSwitch $vds -Name $vsNew -ContactName (Get-VDMark $NewName)
+            Say ":: distributed switch $($vds.Name) -> $vsNew"
         }
 
         Say "Renaming volume $Lab -> $NewName"

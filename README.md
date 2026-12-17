@@ -90,7 +90,7 @@ flowchart LR
 * About 2 GB of disk space for the image. Nothing else is installed on the host.
 
 **vSphere**
-* vCenter with a cluster of ESXi hosts and a **standard vSwitch** present on every host in it.
+* vCenter with a cluster of ESXi hosts and either a **standard vSwitch** present on every host in it or a **distributed switch** the hosts are on.
 * A port group for lab gateways' WAN side (for example `VM Network`).
 * A vCenter account allowed to create vApps, port groups and DRS rules, and to register, reconfigure, power and unregister VMs.
 
@@ -197,7 +197,8 @@ The installer asks for:
 | Portal name | `Acme Lab Portal` | shown in the browser |
 | vCenter server | `vcsa.lab.local` | |
 | vSphere cluster | `Lab-Cluster` | where lab VMs run |
-| Standard vSwitch | `vSwitch0` | lab port groups are created on it, on every host of the cluster |
+| Switch type | `standard` | `standard` or `distributed` (LabBuilder's `vswitch_type`) |
+| vSwitch | `vSwitch0` | lab port groups are created on it: on every host of the cluster for a standard vSwitch, once for a distributed switch |
 | WAN port group | `VM Network` | lab gateways' outside network |
 | VLAN base | `1000` | lab VLANs are allocated above this; your physical switch ports must trunk the range |
 | ONTAP cluster address | `10.0.0.30` | cluster management LIF |
@@ -350,7 +351,7 @@ Both are on the **Manage…** menu of a lab copy (**My labs** or the copy's page
 
 **Rename…** gives a copy a new name everywhere, like vlab 1.x's `rename-vlab.ps1`:
 1. Powers the copy off (it stays off) and unregisters its VMs. Their files stay on the volume.
-2. Renames its port groups in place, keeping their VLANs. A copy with private vSwitches (trunked templates) gets new vSwitches with the same MTU, security settings and port groups, and the old ones are removed.
+2. Renames its port groups in place, keeping their VLANs. A copy with private vSwitches (trunked templates) gets new vSwitches with the same MTU, security settings and port groups, and the old ones are removed. Distributed switches and port groups are renamed in place.
 3. Renames the ONTAP volume, its junction (the datastore folder) and the vApp.
 4. Re-registers the VMs and reconnects their NICs and serial pipes to the new names.
 
@@ -378,7 +379,9 @@ A template is anything the engine can clone. Labs built with [LabBuilder](https:
 6. Optional: a `master` snapshot. Copies are cloned from it; without one, the engine snapshots the template at provision time.
 7. Optional: `catalog\lab_<name>.jpg` or `.png` (picture), a line in `catalog\descriptions.tbl` (text) and `lab_<name>.conf` (RDP login, below).
 
-Templates whose internal networks are trunk (VLAN 4095) port groups get private vSwitches per copy, as in vlab 1.x.
+Templates whose internal networks are trunk (VLAN 4095) port groups get private vSwitches per copy, as in vlab 1.x. A template on its own distributed switch (LabBuilder makes one for labs with their own VLANs) gets its own distributed switch per copy, on every host but without uplinks; the copy's keep-together DRS rule keeps its VMs on one host.
+
+On a distributed switch the portal marks what it makes for a copy (`vLab Portal <copy>` as the port group's description and the switch's contact name), and destroy, rename and delete only change port groups and switches marked for that lab, or by LabBuilder (`LabBuilder <lab>`).
 
 **RDP login per lab (`.conf`)**: a file named after a lab, with any of these lines:
 ```
@@ -479,6 +482,7 @@ Once everyone uses the new portal:
 | `secureCookies` | `false` | `true` when users reach the portal through HTTPS (reverse proxy) |
 | `site.name` | `vLab Portal` | portal name in the browser; admins can override it under **Settings** without a restart |
 | `vcenter.server`, `.cluster`, `.vswitch`, `.wanPortgroup`, `.vlanBase` | | see the greenfield table |
+| `vcenter.vswitchType` | `standard` | `distributed` when `vcenter.vswitch` is a distributed switch |
 | `ontap.cluster`, `.svm`, `.datastore` | | see the greenfield table |
 | `ontap.junctionRoot` | `/<datastore>` | set only if lab volumes are junctioned somewhere else |
 | `labs.firstId`, `.autostart` | `1000`, `false` | copy numbering; power on after provisioning |
@@ -544,7 +548,7 @@ Logs: `logs\portal.log` (server), each job's log on **Activity**, and `podman lo
 * Building labs needs the Linux version of the portal with LabBuilder on the same host. A running build can't be cancelled from the portal, and a failed one starts over.
 * The portal sends no messages. Users see the expiry date only in the portal.
 * One vCenter cluster and one ONTAP SVM per installation.
-* Standard vSwitches only (no distributed switches) and NFS datastores.
+* NFS datastores only. Set `vcenter.vswitchType` and `vcenter.vswitch` to match LabBuilder's `vswitch_type` and `esxi_vswitch`: the installer copies them from LabBuilder only on the first install.
 * Status can lag reality by up to `inventoryIntervalSec`. Admins can use **Refresh status**.
 * Copy names are reused after a copy is destroyed (`lab_x_1001` again). The engine removes stale port groups with that name first.
 * Lab names must be `lab_` followed by a letter or digit. A vlab 1.x lab such as `lab__ThePenthouse` (two underscores) is ignored, along with its `.conf`, until its volume is renamed.

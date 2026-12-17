@@ -4,7 +4,7 @@
   "maxConcurrentJobs": 2,
   "secureCookies": false,
   "site": { "name": "vLab Portal" },
-  "vcenter": { "server": "vcsa.lab.local", "cluster": "Lab-Cluster", "vswitch": "vSwitch0", "wanPortgroup": "VM Network", "vlanBase": 1000 },
+  "vcenter": { "server": "vcsa.lab.local", "cluster": "Lab-Cluster", "vswitch": "vSwitch0", "vswitchType": "standard", "wanPortgroup": "VM Network", "vlanBase": 1000 },
   "ontap": { "cluster": "10.0.0.30", "svm": "svm_labs", "datastore": "LABs", "junctionRoot": "" },
   "labs": { "firstId": 1000, "autostart": false, "maxSnapshotsPerLab": 5 },
   "rdp": { "domain": "lab", "user": "administrator", "password": "<default jumphost password>" },
