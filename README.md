@@ -297,7 +297,7 @@ To go back: `systemctl --user stop vlab-portal` on Linux, then `Enable-Scheduled
 ## Using the portal
 
 **Users**
-* **Catalog → Provision** clones the template. The job page shows the live log, and the copy is usually ready within a minute.
+* **Catalog → Provision** clones the template. The job page shows the live log, and the copy is usually ready within a minute. The copy's VMs are named after it, like a built lab's: the template's `lab_gateway` becomes `lab_1001_gateway` in copy `lab_1001`.
 * **My labs**:
   * **Start** powers on the copy.
   * **Connect** opens the jumphost desktop in a new tab. It appears once the lab is running and the gateway has an IP.
@@ -353,7 +353,7 @@ Both are on the **Manage…** menu of a lab copy (**My labs** or the copy's page
 1. Powers the copy off (it stays off) and unregisters its VMs. Their files stay on the volume.
 2. Renames its port groups in place, keeping their VLANs. A copy with private vSwitches (trunked templates) gets new vSwitches with the same MTU, security settings and port groups, and the old ones are removed. Distributed switches and port groups are renamed in place.
 3. Renames the ONTAP volume, its junction (the datastore folder) and the vApp.
-4. Re-registers the VMs and reconnects their NICs and serial pipes to the new names.
+4. Re-registers the VMs, renames them after the copy, and reconnects their NICs and serial pipes to the new names.
 
 The owner, snapshots and **Reset to original** are kept. The portal remembers the copy's earlier names, so restoring a snapshot taken before the rename reconnects that snapshot's old networks too. A rename takes a few minutes.
 
@@ -483,6 +483,7 @@ Once everyone uses the new portal:
 | `site.name` | `vLab Portal` | portal name in the browser; admins can override it under **Settings** without a restart |
 | `vcenter.server`, `.cluster`, `.vswitch`, `.wanPortgroup`, `.vlanBase` | | see the greenfield table |
 | `vcenter.vswitchType` | `standard` | `distributed` when `vcenter.vswitch` is a distributed switch |
+| `vcenter.esxiHost` | | A standalone ESXi host with no vCenter: leave `vcenter.server` empty (or the same). Labs then go in resource pools instead of vApps, with no DRS rules, and always on standard switches. The same test as LabBuilder's `post`; the installer copies it from `esxi_hostname` (or `esxi_address`). |
 | `ontap.cluster`, `.svm`, `.datastore` | | see the greenfield table |
 | `ontap.junctionRoot` | `/<datastore>` | set only if lab volumes are junctioned somewhere else |
 | `labs.firstId`, `.autostart` | `1000`, `false` | copy numbering; power on after provisioning |

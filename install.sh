@@ -79,20 +79,29 @@ else
   if [[ -n "$LB_VARS" ]]; then
     found="$(lb_vars | helper labbuilder)"
     LB_LOGINS="$(value logins "$found")"
-    if [[ -n "$(value vcenter "$found")" ]]; then
+    if [[ -n "$(value vcenter "$found")$(value esxiHost "$found")" ]]; then
       info "LabBuilder's settings ($LB_VARS):"
       while IFS='=' read -r k v; do [[ "$k" == logins ]] || printf '      %-13s %s\n' "$k" "$v"; done <<<"$found"
       if yes_no 'Use these for the portal?'; then preset="$found"; else LB_LOGINS=""; fi
     else
-      info "No vCenter in $LB_VARS (the portal needs a vCenter and ONTAP); asking instead."
+      info "No vCenter or ESXi host in $LB_VARS (the portal needs one, and ONTAP); asking instead."
       LB_LOGINS=""
     fi
     unset found
   fi
   add() { local v; v="$(value "$1" "$preset")"; answers+="$1=${v:-$(ask_required "$2" "$3")}"$'\n'; }
   add siteName     'Portal name shown in the browser' 'vLab Portal'
-  add vcenter      'vCenter server (FQDN or IP)' ''
-  add cluster      'vSphere cluster that runs the labs' ''
+  # no vCenter, or vCenter is the ESXi host itself: a standalone host (LabBuilder's test), labs in resource pools
+  vc="$(value vcenter "$preset")"; esx="$(value esxiHost "$preset")"
+  [[ -n "$vc$esx" ]] || vc="$(ask 'vCenter server (FQDN or IP); leave empty for a standalone ESXi host' '')"
+  answers+="vcenter=$vc"$'\n'
+  if [[ -n "$vc" && "$vc" != "$esx" ]]; then
+    [[ -z "$esx" ]] || answers+="esxiHost=$esx"$'\n'
+    add cluster      'vSphere cluster that runs the labs' ''
+  else
+    answers+="esxiHost=${esx:-$(ask_required 'ESXi host (FQDN or IP)' '')}"$'\n'
+  fi
+  unset vc esx
   add vswitchType  'Switch type for lab port groups: standard or distributed' 'standard'
   add vswitch      'vSwitch for lab port groups: a standard vSwitch on every host of that cluster, or a distributed switch' 'vSwitch0'
   add wanPortgroup "Port group for the lab gateways' WAN side" 'VM Network'
@@ -136,7 +145,9 @@ if [[ $SKIP_CRED -eq 0 ]]; then
   if [[ -n "${LB_LOGINS:-}" ]] && yes_no "Copy the saved login(s) from LabBuilder's vars too (${LB_LOGINS//,/ and })?"; then
     lb_vars | helper labbuildercred >/dev/null
   fi
-  for c in "vcenter|vCenter $(value vcenter "$have")|administrator@vsphere.local" "ontap|ONTAP cluster $(value ontap "$have")|admin"; do
+  vsphere="vCenter $(value vcenter "$have")|administrator@vsphere.local"
+  [[ -z "$(value standalone "$have")" ]] || vsphere="ESXi host $(value vcenter "$have")|root"
+  for c in "vcenter|$vsphere" "ontap|ONTAP cluster $(value ontap "$have")|admin"; do
     IFS='|' read -r name what default_user <<<"$c"
     if [[ -f "$ROOT/data/$name.cred.xml" && "$(printf '%s\n' "$name" | helper credok)" == ok ]]; then
       info "Using the saved login for $what"

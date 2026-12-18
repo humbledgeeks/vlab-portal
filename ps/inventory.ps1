@@ -6,7 +6,7 @@ $svm = $Cfg.ontap.svm
 
 $vols = @(Get-NcVol -Name 'lab_*' -Vserver $svm)
 $vapps = @{}
-foreach ($a in @(Get-VApp | Where-Object { $_.Name -like 'lab_*' })) {
+foreach ($a in @(Get-LabContainers | Where-Object { $_.Name -like 'lab_*' })) {
     $vms = @($a | Get-VM)
     $gw = $vms | Where-Object { $_.Name -like '*gateway*' } | Select-Object -First 1
     $ip = $null
@@ -15,7 +15,10 @@ foreach ($a in @(Get-VApp | Where-Object { $_.Name -like 'lab_*' })) {
         @{ name = $_.Name; power = "$($_.PowerState)"; os = "$($_.Guest.OSFullName)"; cpu = $_.NumCpu; memGB = [math]::Round($_.MemoryGB, 1)
            ip = @($_.Guest.IPAddress | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' }) -join ', ' }
     })
-    $vapps[$a.Name] = @{ status = "$($a.Status)"; gatewayIp = $ip; vmCount = $vms.Count; vms = $list }
+    # a resource pool (standalone host) has no status of its own: Started while any of its VMs is on
+    $status = if (-not (Test-Standalone)) { "$($a.Status)" }
+              elseif (@($vms | Where-Object PowerState -eq 'PoweredOn').Count) { 'Started' } else { 'Stopped' }
+    $vapps[$a.Name] = @{ status = $status; gatewayIp = $ip; vmCount = $vms.Count; vms = $list }
 }
 
 $templates = @(); $instances = @()

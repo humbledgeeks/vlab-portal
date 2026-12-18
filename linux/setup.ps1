@@ -32,6 +32,12 @@ function Read-LabBuilderVars {
         else { $val = ($val -replace '\s+#.*$', '').Trim() }
         if ($val -and $val -notmatch '\{\{') { $v[$key] = $val }
     }
+    # Without a vCenter (no vcenter_address, or it is the ESXi host's: LabBuilder's own test) the portal
+    # connects to the ESXi host, with the ESXi login
+    if (-not $v['esxi_hostname']) { $v['esxi_hostname'] = $v['esxi_address'] }
+    if (-not $v['vcenter_address'] -or $v['vcenter_address'] -eq $v['esxi_hostname']) {
+        $v['vcenter_username'] = $v['esxi_username']; $v['vcenter_password'] = $v['esxi_password']
+    }
     # LabBuilder itself uses 'admin' when ontap_username is not defined (playbooks/prep.yml)
     if (-not $seen['ontap_username']) { $v['ontap_username'] = 'admin' }
     $v
@@ -42,14 +48,17 @@ switch ($Action) {
         $s = @{}
         while ($null -ne ($line = [Console]::In.ReadLine())) { $i = $line.IndexOf('='); if ($i -gt 0) { $s[$line.Substring(0, $i)] = $line.Substring($i + 1) } }
         $old = if ((Test-Path $CfgPath) -and (Get-Item $CfgPath).Length) { Get-Content $CfgPath -Raw | ConvertFrom-Json } else { $null }
-        if ($old -and $old.vcenter -and $old.vcenter.server) { $cfg = $old }   # reinstall, or a config.json copied from Windows
+        if ($old -and $old.vcenter -and ($old.vcenter.server -or $old.vcenter.esxiHost)) { $cfg = $old }   # reinstall, or a config.json copied from Windows
         else {
             if (-not $s.Count) { 'port='; return }   # nothing configured yet and no answers: install.sh asks, then calls again
-            foreach ($k in 'vcenter', 'cluster', 'ontapCluster', 'svm', 'datastore') { if (-not $s.$k) { throw "Setting '$k' is empty." } }
+            # a standalone ESXi host (esxiHost) needs no vCenter or cluster: the same test as LabBuilder's post.yml
+            $standalone = -not $s.vcenter -or $s.vcenter -eq $s.esxiHost
+            $need = @(if ($standalone) { 'esxiHost' } else { 'vcenter', 'cluster' }) + 'ontapCluster', 'svm', 'datastore'
+            foreach ($k in $need) { if (-not $s.$k) { throw "Setting '$k' is empty." } }
             $cfg = [pscustomobject][ordered]@{
                 port = [int]$s.port; inventoryIntervalSec = 60; maxConcurrentJobs = 2; secureCookies = $false
                 site    = [pscustomobject][ordered]@{ name = $(if ($s.siteName) { $s.siteName } else { 'vLab Portal' }) }
-                vcenter = [pscustomobject][ordered]@{ server = $s.vcenter; cluster = $s.cluster; vswitch = $s.vswitch
+                vcenter = [pscustomobject][ordered]@{ server = "$($s.vcenter)"; esxiHost = "$($s.esxiHost)"; cluster = "$($s.cluster)"; vswitch = $s.vswitch
                                                        vswitchType = $(if ($s.vswitchType -eq 'distributed') { 'distributed' } else { 'standard' })
                                                        wanPortgroup = $s.wanPortgroup; vlanBase = [int]$s.vlanBase }
                 ontap   = [pscustomobject][ordered]@{ cluster = $s.ontapCluster; svm = $s.svm; datastore = $s.datastore; junctionRoot = '' }
@@ -67,7 +76,9 @@ switch ($Action) {
         if ($cfg.PSObject.Properties['legacyCmdbDir']) { $cfg.PSObject.Properties.Remove('legacyCmdbDir') }   # a Windows path means nothing here
         $cfg | ConvertTo-Json -Depth 5 | Set-Content $CfgPath -Encoding ascii
         "port=$([int]$cfg.port)"
-        "vcenter=$($cfg.vcenter.server)"
+        $standalone = -not $cfg.vcenter.server -or $cfg.vcenter.server -eq $cfg.vcenter.esxiHost
+        "vcenter=$(if ($standalone) { $cfg.vcenter.esxiHost } else { $cfg.vcenter.server })"   # the server the portal connects to
+        if ($standalone) { 'standalone=yes' }
         "ontap=$($cfg.ontap.cluster)"
         "guacamole=$($cfg.guacamole.url)"
     }
@@ -89,9 +100,14 @@ switch ($Action) {
         try {
             Import-Module VMware.VimAutomation.Core
             $null = Set-PowerCLIConfiguration -Scope Session -InvalidCertificateAction Ignore -ParticipateInCEIP $false -DisplayDeprecationWarnings $false -Confirm:$false
-            $null = Connect-VIServer -Server $cfg.vcenter.server -Credential (Import-Clixml (Join-Path $DataDir 'vcenter.cred.xml'))
-            $cl = Get-Cluster -Name $cfg.vcenter.cluster
-            "    vCenter OK: cluster $($cl.Name), $(@($cl | Get-VMHost).Count) host(s)"
+            if (-not $cfg.vcenter.server -or $cfg.vcenter.server -eq $cfg.vcenter.esxiHost) {
+                $null = Connect-VIServer -Server $cfg.vcenter.esxiHost -Credential (Import-Clixml (Join-Path $DataDir 'vcenter.cred.xml'))
+                "    ESXi host OK: $(@(Get-VMHost).Name), no vCenter (labs go in resource pools)"
+            } else {
+                $null = Connect-VIServer -Server $cfg.vcenter.server -Credential (Import-Clixml (Join-Path $DataDir 'vcenter.cred.xml'))
+                $cl = Get-Cluster -Name $cfg.vcenter.cluster
+                "    vCenter OK: cluster $($cl.Name), $(@($cl | Get-VMHost).Count) host(s)"
+            }
         } catch { $ok = $false; "    ! vCenter test failed: $($_.Exception.Message)" }
         try {
             Import-Module NetApp.ONTAP
@@ -103,7 +119,7 @@ switch ($Action) {
     'labbuilder' {
         $v = Read-LabBuilderVars
         # portal setting = LabBuilder variable
-        $map = [ordered]@{ vcenter = 'vcenter_address'; cluster = 'vcenter_cluster'; vswitch = 'esxi_vswitch'; vswitchType = 'vswitch_type'; wanPortgroup = 'vm_network'
+        $map = [ordered]@{ vcenter = 'vcenter_address'; esxiHost = 'esxi_hostname'; cluster = 'vcenter_cluster'; vswitch = 'esxi_vswitch'; vswitchType = 'vswitch_type'; wanPortgroup = 'vm_network'
                            vlanBase = 'vlan_start'; ontapCluster = 'ontap_address'; svm = 'ontap_svm_name'; datastore = 'ontap_vol_labs' }
         foreach ($k in $map.Keys) { if ($v[$map[$k]]) { "$k=$($v[$map[$k]])" } }
         "logins=$((@('vcenter', 'ontap') | Where-Object { $v["${_}_username"] -and $v["${_}_password"] }) -join ',')"

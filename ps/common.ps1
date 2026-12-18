@@ -24,12 +24,49 @@ function Connect-Lab {
         -DisplayDeprecationWarnings $false -Confirm:$false
     $vc = Import-Clixml (Join-Path $PortalRoot 'data\vcenter.cred.xml')
     $nc = Import-Clixml (Join-Path $PortalRoot 'data\ontap.cred.xml')
-    $null = Connect-VIServer -Server $Cfg.vcenter.server -Credential $vc
+    $null = Connect-VIServer -Server (Get-VIServerName) -Credential $vc
     $null = Connect-NcController $Cfg.ontap.cluster -Vserver $Cfg.ontap.svm -Credential $nc
 }
 
+# A standalone ESXi host (vcenter.esxiHost) has no vCenter: no cluster, DRS, vApps or distributed switches,
+# but it has resource pools. The same test as LabBuilder's post.yml: there is no vCenter address, or the
+# vCenter address is the ESXi host's.
+function Test-Standalone { -not "$($Cfg.vcenter.server)" -or "$($Cfg.vcenter.server)" -eq "$($Cfg.vcenter.esxiHost)" }
+function Get-VIServerName { if (Test-Standalone) { $Cfg.vcenter.esxiHost } else { $Cfg.vcenter.server } }
+
 function Get-LabCluster { Get-Cluster -Name $Cfg.vcenter.cluster }
-function Get-LabHosts { Get-LabCluster | Get-VMHost }
+function Get-LabHosts { if (Test-Standalone) { Get-VMHost } else { Get-LabCluster | Get-VMHost } }
+function Get-LabDatacenter { if (Test-Standalone) { Get-Datacenter } else { Get-LabCluster | Get-Datacenter } }
+
+# A lab's VMs are grouped in a container named after the lab: a vApp on vCenter, a resource pool on a
+# standalone host (LabBuilder's post does the same).
+function Get-LabContainerKind { if (Test-Standalone) { 'resource pool' } else { 'vApp' } }
+function Get-LabContainer([string]$name) {
+    if (Test-Standalone) { Get-ResourcePool -Name $name -ErrorAction SilentlyContinue } else { Get-VApp -Name $name -ErrorAction SilentlyContinue }
+}
+function Get-LabContainers { if (Test-Standalone) { Get-ResourcePool | Where-Object { $_.Name -ne 'Resources' } } else { Get-VApp } }
+function New-LabContainer([string]$name) {
+    if (Test-Standalone) { New-ResourcePool -Location (Get-ResourcePool -Name Resources) -Name $name }
+    else { New-VApp -Name $name -Location (Get-LabCluster) }
+}
+# Removes the container from the inventory; the VMs' files stay. Removing a resource pool would move its
+# VMs up to the host's own pool, so they are unregistered first, as removing a vApp does.
+function Remove-LabContainer($container) {
+    if (Test-Standalone) {
+        foreach ($vm in @($container | Get-VM)) { Remove-VM -VM $vm -Confirm:$false }
+        Remove-ResourcePool -ResourcePool $container -Confirm:$false
+    } else { Remove-VApp -VApp $container -Confirm:$false }
+}
+function Rename-LabContainer($container, [string]$name) {
+    if (Test-Standalone) { Set-ResourcePool -ResourcePool $container -Name $name } else { Set-VApp -VApp $container -Name $name }
+}
+# Moves $vm into $container. A standalone host can't relocate a VM, but it can move it between its pools.
+function Move-IntoLabContainer($container, $vm) {
+    if (Test-Standalone) { $container.ExtensionData.MoveIntoResourcePool(@($vm.ExtensionData.MoRef)); return }
+    $move = New-Object VMware.Vim.VirtualMachineRelocateSpec
+    $move.Pool = $container.ExtensionData.MoRef
+    $vm.ExtensionData.RelocateVM($move, [VMware.Vim.VirtualMachineMovePriority]::defaultPriority)
+}
 function Get-JunctionRoot {
     if ($Cfg.ontap.junctionRoot) { return $Cfg.ontap.junctionRoot.TrimEnd('/') }
     return '/' + $Cfg.ontap.datastore
@@ -53,7 +90,7 @@ function Get-PortGroupsLike([string]$prefix) {
 # vcenter.vswitchType (LabBuilder's vswitch_type): 'standard' puts a copy's port groups on the standard
 # vSwitch vcenter.vswitch of every host; 'distributed' makes distributed port groups on the distributed switch
 # vcenter.vswitch instead.
-function Test-Distributed { "$($Cfg.vcenter.vswitchType)" -eq 'distributed' }
+function Test-Distributed { -not (Test-Standalone) -and "$($Cfg.vcenter.vswitchType)" -eq 'distributed' }
 
 # Distributed port groups and switches are shared by every host, so they carry a mark naming the lab they
 # were made for ("vLab Portal <lab>", or LabBuilder's "LabBuilder <lab>"). Only marked ones are changed or removed.
@@ -63,6 +100,7 @@ function Test-VDMarked([string]$mark, [string]$lab) { $mark -ceq "vLab Portal $l
 # Lab $name's distributed networks: its own switches (marked; LabBuilder makes one for labs with their own
 # VLANs), and its marked port groups named $name or ${name}_* on other switches.
 function Get-LabVDNetworks([string]$name) {
+    if (Test-Standalone) { return [pscustomobject]@{ Portgroups = @(); Switches = @() } }   # no distributed switches
     $switches = @(Get-VDSwitch -ErrorAction SilentlyContinue | Where-Object { Test-VDMarked $_.ExtensionData.Config.Contact.Name $name })
     $pgs = @(Get-VDPortgroup -ErrorAction SilentlyContinue | Where-Object {
         ($_.Name -eq $name -or $_.Name -like "${name}_*") -and (Test-VDMarked $_.Notes $name) -and $switches.Id -notcontains $_.VDSwitch.Id })
@@ -108,7 +146,7 @@ function Get-UsedVlans {
     foreach ($h in Get-VMHost) {
         $h | Get-VirtualPortGroup -Standard -ErrorAction SilentlyContinue | ForEach-Object { $used[[int]$_.VLanId] = $true }
     }
-    foreach ($pg in @(Get-VDPortgroup -ErrorAction SilentlyContinue)) {
+    foreach ($pg in @(if (-not (Test-Standalone)) { Get-VDPortgroup -ErrorAction SilentlyContinue })) {
         $id = $pg.ExtensionData.Config.DefaultPortConfig.Vlan.VlanId
         if ($id -is [int]) { $used[$id] = $true }   # a trunk has ranges instead
     }
@@ -118,12 +156,12 @@ function Get-UsedVlans {
 # Connects a network adapter to the network named $name: the distributed port group of that name if there
 # is one, else the standard port group.
 function Set-LabNic($nic, [string]$name) {
-    $dv = @(Get-VDPortgroup -Name $name -ErrorAction SilentlyContinue)
+    $dv = @(if (-not (Test-Standalone)) { Get-VDPortgroup -Name $name -ErrorAction SilentlyContinue })
     if ($dv.Count) { $null = $nic | Set-NetworkAdapter -Portgroup $dv[0] -Confirm:$false }
     else { $null = $nic | Set-NetworkAdapter -NetworkName $name -Confirm:$false }
 }
 
-# Re-registers every VM found in the lab's folder on the datastore into the vApp.
+# Re-registers every VM found in the lab's folder on the datastore into the lab's vApp or resource pool.
 function Register-LabVMs([string]$labName, $vapp, $vmHost) {
     $ds = Get-Datastore -Name $Cfg.ontap.datastore | ForEach-Object { Get-View $_.Id }
     $spec = New-Object VMware.Vim.HostDatastoreBrowserSearchSpec
@@ -136,37 +174,39 @@ function Register-LabVMs([string]$labName, $vapp, $vmHost) {
             $vmx = $folder.FolderPath.TrimEnd('/') + '/' + $file.Path
             $vm = New-VM -VMFilePath $vmx -VMHost $vmHost -ResourcePool $vapp
             # New-VM can leave the VM in the cluster's root pool; move it into the vApp explicitly
-            $move = New-Object VMware.Vim.VirtualMachineRelocateSpec
-            $move.Pool = $vapp.ExtensionData.MoRef
-            $vm.ExtensionData.RelocateVM($move, [VMware.Vim.VirtualMachineMovePriority]::defaultPriority)
+            Move-IntoLabContainer $vapp $vm
             Say ":: registered $($vm.Name)"
         }
     }
 }
 
-# Every VM belonging to a lab: members of its vApp plus any VM whose files live in the lab's
+# Every VM belonging to a lab: members of its vApp (or resource pool) plus any VM whose files live in the lab's
 # folder on the datastore (catches VMs that ended up outside the vApp).
 function Get-LabVMs([string]$labName) {
     $byId = @{}
-    foreach ($vm in @(Get-VApp -Name $labName -ErrorAction SilentlyContinue | Get-VM)) { $byId[$vm.Id] = $vm }
+    foreach ($vm in @(Get-LabContainer $labName | Get-VM)) { $byId[$vm.Id] = $vm }
     $prefix = "[$($Cfg.ontap.datastore)] $labName/"
     # StartsWith, not -like: '[datastore]' would be read as a wildcard character set
     foreach ($vm in @(Get-VM | Where-Object { "$($_.ExtensionData.Config.Files.VmPathName)".StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })) { $byId[$vm.Id] = $vm }
     return @($byId.Values)
 }
 
-# Makes a lab copy's VMs use the copy's own networks, serial pipes and uuid policy.
+# Makes a lab copy's VMs use the copy's own names, networks, serial pipes and uuid policy.
 # Idempotent: run after provisioning and again after every restore (a restored .vmx
 # may point at the template's networks again).
 function Repair-LabCopy([string]$copy, [string]$template) {
-    $vapp = Get-VApp -Name $copy
+    $vapp = Get-LabContainer $copy
     $vms = @(Get-LabVMs $copy)
     foreach ($vm in $vms) {
         if ($vm.ExtensionData.ResourcePool.Value -ne $vapp.ExtensionData.MoRef.Value) {
-            $move = New-Object VMware.Vim.VirtualMachineRelocateSpec
-            $move.Pool = $vapp.ExtensionData.MoRef
-            $vm.ExtensionData.RelocateVM($move, [VMware.Vim.VirtualMachineMovePriority]::defaultPriority)
-            Say ":: moved $($vm.Name) into vApp $copy"
+            Move-IntoLabContainer $vapp $vm
+            Say ":: moved $($vm.Name) into $(Get-LabContainerKind) $copy"
+        }
+        # the copy's VMs are named after it, like a built lab's: lab_gateway becomes lab_1001_gateway
+        if ($vm.Name -notlike "$copy*" -and $vm.Name -like "$template*") {
+            $old = $vm.Name
+            $vm = Set-VM -VM $vm -Name ($copy + $old.Substring($template.Length)) -Confirm:$false
+            Say ":: renamed $old -> $($vm.Name)"
         }
         $isGateway = $vm.Name -like '*gateway*'
         $wanDone = $false
@@ -202,6 +242,7 @@ function Repair-LabCopy([string]$copy, [string]$template) {
         $null = $vm | New-AdvancedSetting -Name uuid.action -Value keep -Confirm:$false -Force -WarningAction SilentlyContinue
     }
     # keep a copy's VMs on one host (internal lab networks can be host-local port groups or a switch without uplinks)
+    if (Test-Standalone) { return }   # one host, no DRS
     $cluster = Get-LabCluster
     Get-DrsRule -Cluster $cluster -Name $copy -ErrorAction SilentlyContinue | Remove-DrsRule -Confirm:$false
     if ($vms.Count -gt 1) { $null = New-DrsRule -Cluster $cluster -Name $copy -KeepTogether $true -VM (Get-LabVMs $copy) }
@@ -226,8 +267,8 @@ function Get-BuiltLab([string]$name) {
     if ($datastore -and $volume.JunctionPath -and "$($datastore.RemotePath)".TrimEnd('/') -ne $volume.JunctionPath) {
         throw "Datastore $name is $($datastore.RemotePath), not this lab's volume; refusing."
     }
-    # the lab's VMs: in its vApp, on its datastore, or named after it
-    $vapp = Get-VApp | Where-Object { $_.Name -eq $name }
+    # the lab's VMs: in its vApp (or resource pool), on its datastore, or named after it
+    $vapp = Get-LabContainers | Where-Object { $_.Name -eq $name }
     $inApp = @(if ($vapp) { $vapp | Get-VM | ForEach-Object Id })
     $all = @(Get-VM)
     $path = { param($vm) "$($vm.ExtensionData.Config.Files.VmPathName)" }
@@ -252,11 +293,11 @@ function Get-BuiltLab([string]$name) {
         $found = (Get-View $ds.ExtensionData.Browser).SearchDatastore("[$($ds.Name)]", $spec)
         $isos += @($found.File | Where-Object { & $own $_.Path } | ForEach-Object { "[$($ds.Name)] $($_.Path)" })
     }
-    $cluster = Get-LabCluster
+    $cluster = if (-not (Test-Standalone)) { Get-LabCluster }
     [pscustomobject]@{
         VMs = $vms; VApp = $vapp; Networks = $networks; VDNetworks = $vdNetworks; ISOs = $isos; Datastore = $datastore; Volume = $volume
-        Rules = @(Get-DrsVMHostRule -Cluster $cluster | Where-Object { $_.Name -eq "${name}_drs" })
-        Groups = @(Get-DrsClusterGroup -Cluster $cluster | Where-Object { $_.Name -in "${name}_vms", "${name}_host" })
+        Rules = @(if ($cluster) { Get-DrsVMHostRule -Cluster $cluster | Where-Object { $_.Name -eq "${name}_drs" } })
+        Groups = @(if ($cluster) { Get-DrsClusterGroup -Cluster $cluster | Where-Object { $_.Name -in "${name}_vms", "${name}_host" } })
     }
 }
 
