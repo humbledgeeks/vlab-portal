@@ -110,7 +110,7 @@ function renderChrome(hash) {
   $('#site-name').textContent = site;
   document.title = site;
   $('#who-name').textContent = state.me.user.displayName || state.me.user.username;
-  const links = [['#/', 'Dashboard'], ['#/labs', 'My labs'], ['#/catalog', 'Catalog'], ...(state.me.user.mayBuild ? [['#/blueprints', 'Blueprints']] : []), ['#/jobs', 'Activity']];
+  const links = [['#/', 'Dashboard'], ['#/labs', 'My labs'], ...(state.me.site.cloning ? [['#/catalog', 'Catalog']] : []), ...(state.me.user.mayBuild ? [['#/blueprints', 'Blueprints']] : []), ['#/jobs', 'Activity']];
   if (isAdmin()) links.push(['#/admin/users', 'Users'], ['#/admin/audit', 'Audit log'], ['#/admin/settings', 'Settings']);
   if (state.me.user.mustChangePassword) links.length = 0;
   $('#nav').replaceChildren(...links.map(([href, label]) => {
@@ -287,14 +287,14 @@ async function viewDashboard() {
   const jobs = await api('/api/jobs?hours=8&limit=50');
   render(
     pageHead(`Welcome, ${state.me.user.displayName || state.me.user.username}`, inv.updatedAt ? `Status updated ${when(inv.updatedAt.replace('T', ' ').replace(/\..*/, ''))}` : null,
-      h('a', { class: 'btn primary', href: '#/catalog' }, 'Browse catalog')),
+      getLab('Browse catalog')),
     inventoryNotice(inv),
     h('div', { class: 'tiles' }, tiles),
     extensionRequests(inv.labs),
     h('div', { class: 'section' }, h('h2', {}, isAdmin() ? 'All labs' : 'Your labs'),
       inv.labs.length ? labsTable(inv.labs.slice(0, 8), true)
-        : h('div', { class: 'card empty' }, h('h2', {}, 'No labs yet'), h('p', {}, 'Pick one from the catalog to get your own copy.'),
-          h('a', { class: 'btn primary', href: '#/catalog' }, 'Open catalog'))),
+        : h('div', { class: 'card empty' }, h('h2', {}, 'No labs yet'), state.me.site.cloning ? h('p', {}, 'Pick one from the catalog to get your own copy.') : null,
+          getLab('Open catalog'))),
     h('div', { class: 'section' }, h('h2', {}, 'Recent activity (last 8 hours)'),
       jobsTable(jobs, h('span', {}, 'Nothing in the last 8 hours. ', h('a', { href: '#/jobs' }, 'See all activity')))));
   every(15000, () => { if (location.hash === '#/' || location.hash === '') softRefresh(viewDashboard); });
@@ -699,17 +699,23 @@ function editDescription(t) {
     } }, 'Save')]);
 }
 
+// Where a user gets a lab: the catalog, or without ONTAP (no copies) the blueprints, if they may build
+function getLab(label) {
+  if (state.me.site.cloning) return h('a', { class: 'btn primary', href: '#/catalog' }, label);
+  return state.me.user.mayBuild ? h('a', { class: 'btn primary', href: '#/blueprints' }, 'Build a lab') : null;
+}
+
 async function viewLabs() {
   if (isAdmin()) usersCache = await api('/api/users');
   const inv = await loadInventory();
   render(
     pageHead('My labs',
       isAdmin() ? 'Every copy and every built lab. Assign an owner to hand a lab to a user.' : `${inv.quota.used} of ${inv.quota.max} lab slot(s) used.`,
-      h('a', { class: 'btn primary', href: '#/catalog' }, 'Get another lab')),
+      getLab('Get another lab')),
     inventoryNotice(inv),
     extensionRequests(inv.labs),
     inv.labs.length ? labsTable(inv.labs, false)
-      : h('div', { class: 'card empty' }, h('h2', {}, 'No labs yet'), h('a', { class: 'btn primary', href: '#/catalog' }, 'Open catalog')));
+      : h('div', { class: 'card empty' }, h('h2', {}, 'No labs yet'), getLab('Open catalog')));
   every(15000, () => { if (location.hash === '#/labs') softRefresh(viewLabs); });
 }
 

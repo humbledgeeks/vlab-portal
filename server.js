@@ -60,6 +60,14 @@ const ownedCount = (userId) => db.prepare('SELECT COUNT(*) n FROM labs WHERE own
 const overLimit = (req) => (!isAdmin(req) && ownedCount(req.user.id) >= req.user.max_labs
   ? `You already have ${ownedCount(req.user.id)} lab(s); your limit is ${req.user.max_labs}. Delete one first.` : null);
 
+// Without ONTAP (ontap.cluster empty) there is nothing to clone: copies, snapshots, rename, split and
+// the catalog are off, and built labs still work.
+const cloning = () => !!config.ontap.cluster;
+function needsOntap(req, res, next) {
+  if (cloning()) return next();
+  res.status(409).json({ error: 'Cloning is off: this portal has no ONTAP.' });
+}
+
 function canUseLab(req, name) {
   const row = labRow(name);
   return row && (isAdmin(req) || row.owner_id === req.user.id) ? row : null;
@@ -97,7 +105,7 @@ app.get('/api/me', auth.requireUser, (req, res) => {
   res.json({
     user: { id: req.user.id, username: req.user.username, displayName: req.user.display_name, role: req.user.role,
       maxLabs: req.user.max_labs, mayBuild: builds.available() && (isAdmin(req) || !!req.user.may_build), mustChangePassword: !!req.user.must_change_password },
-    site: { name: siteName(), guacamole: guac.enabled(), maxSnapshotsPerLab: config.labs.maxSnapshotsPerLab },
+    site: { name: siteName(), guacamole: guac.enabled(), maxSnapshotsPerLab: config.labs.maxSnapshotsPerLab, cloning: cloning() },
   });
 });
 
@@ -177,7 +185,7 @@ app.get('/api/diagram/:template', auth.requireUser, (req, res) => {
 });
 
 // ---- user actions on catalog and labs ---------------------------------------------------
-app.post('/api/catalog/:template/provision', auth.requireUser, (req, res) => {
+app.post('/api/catalog/:template/provision', auth.requireUser, needsOntap, (req, res) => {
   const t = req.params.template;
   const inv = vlab.inventory();
   if (!vlab.isLabName(t) || !inv.templates.some((x) => x.name === t)) return res.status(404).json({ error: 'No such catalog lab.' });
@@ -284,7 +292,7 @@ function labForSnapshots(req, res) {
   return inst;
 }
 
-app.post('/api/labs/:name/snapshots', auth.requireUser, (req, res) => {
+app.post('/api/labs/:name/snapshots', auth.requireUser, needsOntap, (req, res) => {
   const inst = labForSnapshots(req, res); if (!inst) return;
   const own = snapshotsOf(inst).filter((s) => !s.original).length;
   if (own >= config.labs.maxSnapshotsPerLab) {
@@ -299,7 +307,7 @@ app.post('/api/labs/:name/snapshots', auth.requireUser, (req, res) => {
   } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
-app.post('/api/labs/:name/snapshots/:snap/restore', auth.requireUser, (req, res) => {
+app.post('/api/labs/:name/snapshots/:snap/restore', auth.requireUser, needsOntap, (req, res) => {
   const inst = labForSnapshots(req, res); if (!inst) return;
   const snap = snapshotsOf(inst).find((s) => s.name === req.params.snap);
   if (!snap) return res.status(404).json({ error: 'No such snapshot.' });
@@ -311,7 +319,7 @@ app.post('/api/labs/:name/snapshots/:snap/restore', auth.requireUser, (req, res)
   } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
-app.delete('/api/labs/:name/snapshots/:snap', auth.requireUser, (req, res) => {
+app.delete('/api/labs/:name/snapshots/:snap', auth.requireUser, needsOntap, (req, res) => {
   const inst = labForSnapshots(req, res); if (!inst) return;
   const snap = snapshotsOf(inst).find((s) => s.name === req.params.snap);
   if (!snap) return res.status(404).json({ error: 'No such snapshot.' });
@@ -449,7 +457,7 @@ app.put('/api/settings', auth.requireUser, auth.requireAdmin, (req, res) => {
 });
 
 // ---- admin: catalog maintenance -----------------------------------------------------------
-app.get('/api/catalog/:template/connect', auth.requireUser, auth.requireAdmin, (req, res) => {
+app.get('/api/catalog/:template/connect', auth.requireUser, auth.requireAdmin, needsOntap, (req, res) => {
   const t = req.params.template;
   if (!guac.enabled()) return res.status(503).json({ error: 'Remote desktop is not configured yet.' });
   const inst = vlab.isLabName(t) && vlab.inventory().templates.find((x) => x.name === t);
@@ -459,7 +467,7 @@ app.get('/api/catalog/:template/connect', auth.requireUser, auth.requireAdmin, (
 
 // UI action -> engine action for catalog templates
 const TEMPLATE_ACTIONS = { enable: 'template-enable', disable: 'template-disable', snapshot: 'template-master', start: 'start', stop: 'stop', kill: 'kill' };
-app.post('/api/catalog/:template/:action', auth.requireUser, auth.requireAdmin, (req, res) => {
+app.post('/api/catalog/:template/:action', auth.requireUser, auth.requireAdmin, needsOntap, (req, res) => {
   const { template: t, action } = req.params;
   if (!Object.hasOwn(TEMPLATE_ACTIONS, action)) return res.status(404).json({ error: 'Unknown action.' });
   if (!vlab.isLabName(t) || !vlab.inventory().templates.some((x) => x.name === t)) return res.status(404).json({ error: 'No such catalog lab.' });
@@ -616,7 +624,7 @@ function newNameProblem(newName, current) {
   return null;
 }
 
-app.post('/api/labs/:name/rename', auth.requireUser, auth.requireAdmin, (req, res) => {
+app.post('/api/labs/:name/rename', auth.requireUser, auth.requireAdmin, needsOntap, (req, res) => {
   const inst = labForSnapshots(req, res); if (!inst) return;
   const newName = String((req.body || {}).newName || '').trim();
   const problem = newNameProblem(newName, inst.name);
@@ -628,7 +636,7 @@ app.post('/api/labs/:name/rename', auth.requireUser, auth.requireAdmin, (req, re
   } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
-app.post('/api/labs/:name/split', auth.requireUser, auth.requireAdmin, (req, res) => {
+app.post('/api/labs/:name/split', auth.requireUser, auth.requireAdmin, needsOntap, (req, res) => {
   const inst = labForSnapshots(req, res); if (!inst) return;
   const newName = String((req.body || {}).newName || '').trim();
   const problem = newNameProblem(newName, inst.name);
@@ -669,4 +677,4 @@ jobs.setOnFinished((job, ok) => {
 vlab.setOnUpdated(expiry.sweep);
 expiry.updateClocks();   // labs from before there were expiry dates get 30 days from now
 vlab.startPolling();
-app.listen(config.port, () => console.log(`[portal] listening on http://0.0.0.0:${config.port} (vCenter ${config.vcenter.server}, ONTAP ${config.ontap.cluster}/${config.ontap.svm})`));
+app.listen(config.port, () => console.log(`[portal] listening on http://0.0.0.0:${config.port} (vSphere ${config.vcenter.server || config.vcenter.esxiHost}, ${cloning() ? `ONTAP ${config.ontap.cluster}/${config.ontap.svm}` : 'no ONTAP: cloning off'})`));

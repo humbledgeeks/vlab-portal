@@ -53,15 +53,16 @@ switch ($Action) {
             if (-not $s.Count) { 'port='; return }   # nothing configured yet and no answers: install.sh asks, then calls again
             # a standalone ESXi host (esxiHost) needs no vCenter or cluster: the same test as LabBuilder's post.yml
             $standalone = -not $s.vcenter -or $s.vcenter -eq $s.esxiHost
-            $need = @(if ($standalone) { 'esxiHost' } else { 'vcenter', 'cluster' }) + 'ontapCluster', 'svm', 'datastore'
+            # without ONTAP (no ontapCluster) cloning is off and built labs live on vmDatastore
+            $need = @(if ($standalone) { 'esxiHost' } else { 'vcenter', 'cluster' }) + @(if ($s.ontapCluster) { 'svm', 'datastore' } else { 'vmDatastore' })
             foreach ($k in $need) { if (-not $s.$k) { throw "Setting '$k' is empty." } }
             $cfg = [pscustomobject][ordered]@{
                 port = [int]$s.port; inventoryIntervalSec = 60; maxConcurrentJobs = 2; secureCookies = $false
                 site    = [pscustomobject][ordered]@{ name = $(if ($s.siteName) { $s.siteName } else { 'vLab Portal' }) }
                 vcenter = [pscustomobject][ordered]@{ server = "$($s.vcenter)"; esxiHost = "$($s.esxiHost)"; cluster = "$($s.cluster)"; vswitch = $s.vswitch
                                                        vswitchType = $(if ($s.vswitchType -eq 'distributed') { 'distributed' } else { 'standard' })
-                                                       wanPortgroup = $s.wanPortgroup; vlanBase = [int]$s.vlanBase }
-                ontap   = [pscustomobject][ordered]@{ cluster = $s.ontapCluster; svm = $s.svm; datastore = $s.datastore; junctionRoot = '' }
+                                                       wanPortgroup = $s.wanPortgroup; vlanBase = [int]$s.vlanBase; vmDatastore = "$($s.vmDatastore)" }
+                ontap   = [pscustomobject][ordered]@{ cluster = "$($s.ontapCluster)"; svm = "$($s.svm)"; datastore = "$($s.datastore)"; junctionRoot = '' }
                 labs    = [pscustomobject][ordered]@{ firstId = [int]$s.firstId; autostart = ("$($s.autostart)" -eq 'true'); maxSnapshotsPerLab = 5 }
                 rdp     = [pscustomobject][ordered]@{ domain = $s.rdpDomain; user = $s.rdpUser; password = $s.rdpPassword }
                 guacamole = [pscustomobject][ordered]@{ url = ''; jsonSecretKey = '' }
@@ -109,18 +110,21 @@ switch ($Action) {
                 "    vCenter OK: cluster $($cl.Name), $(@($cl | Get-VMHost).Count) host(s)"
             }
         } catch { $ok = $false; "    ! vCenter test failed: $($_.Exception.Message)" }
-        try {
+        if (-not $cfg.ontap.cluster) { "    No ONTAP: cloning is off; built labs on datastore $($cfg.vcenter.vmDatastore)" }
+        else { try {
             Import-Module NetApp.ONTAP
             $null = Connect-NcController $cfg.ontap.cluster -Vserver $cfg.ontap.svm -Credential (Import-Clixml (Join-Path $DataDir 'ontap.cred.xml'))
             "    ONTAP OK: $(@(Get-NcVol -Name 'lab_*' -Vserver $cfg.ontap.svm).Count) lab volume(s) on SVM $($cfg.ontap.svm)"
-        } catch { $ok = $false; "    ! ONTAP test failed: $($_.Exception.Message)" }
+        } catch { $ok = $false; "    ! ONTAP test failed: $($_.Exception.Message)" } }
         if (-not $ok) { exit 1 }
     }
     'labbuilder' {
         $v = Read-LabBuilderVars
         # portal setting = LabBuilder variable
         $map = [ordered]@{ vcenter = 'vcenter_address'; esxiHost = 'esxi_hostname'; cluster = 'vcenter_cluster'; vswitch = 'esxi_vswitch'; vswitchType = 'vswitch_type'; wanPortgroup = 'vm_network'
-                           vlanBase = 'vlan_start'; ontapCluster = 'ontap_address'; svm = 'ontap_svm_name'; datastore = 'ontap_vol_labs' }
+                           vlanBase = 'vlan_start'; ontapCluster = 'ontap_address'; svm = 'ontap_svm_name'; datastore = 'ontap_vol_labs'
+                           vmDatastore = 'lab_vm_datastore' }
+        if ($v['ontap_address']) { $map.Remove('vmDatastore') }   # with ONTAP each lab has its own datastore
         foreach ($k in $map.Keys) { if ($v[$map[$k]]) { "$k=$($v[$map[$k]])" } }
         "logins=$((@('vcenter', 'ontap') | Where-Object { $v["${_}_username"] -and $v["${_}_password"] }) -join ',')"
     }
