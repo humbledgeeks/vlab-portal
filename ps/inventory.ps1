@@ -4,8 +4,8 @@
 Connect-Lab
 $svm = $Cfg.ontap.svm
 
-$vols = @(Get-NcVol -Name 'lab_*' -Vserver $svm)
-$vapps = @{}
+$vols = @(if (Test-Ontap) { Get-NcVol -Name 'lab_*' -Vserver $svm })
+$vapps = @{}; $usedGB = @{}
 foreach ($a in @(Get-LabContainers | Where-Object { $_.Name -like 'lab_*' })) {
     $vms = @($a | Get-VM)
     $gw = $vms | Where-Object { $_.Name -like '*gateway*' } | Select-Object -First 1
@@ -19,6 +19,7 @@ foreach ($a in @(Get-LabContainers | Where-Object { $_.Name -like 'lab_*' })) {
     $status = if (-not (Test-Standalone)) { "$($a.Status)" }
               elseif (@($vms | Where-Object PowerState -eq 'PoweredOn').Count) { 'Started' } else { 'Stopped' }
     $vapps[$a.Name] = @{ status = $status; gatewayIp = $ip; vmCount = $vms.Count; vms = $list }
+    $usedGB[$a.Name] = [math]::Round(($vms | Measure-Object UsedSpaceGB -Sum).Sum, 1)
 }
 
 $templates = @(); $instances = @()
@@ -47,15 +48,26 @@ foreach ($v in $vols) {
         $templates += $item
     }
 }
+# without ONTAP a lab is its vApp (or resource pool); the portal keeps the built ones and lists no catalog
+if (-not (Test-Ontap)) {
+    $templates = @($vapps.Keys | Sort-Object | ForEach-Object { @{ name = $_; sizeGB = $usedGB[$_]; vapp = $vapps[$_] } })
+}
 
 $hosts = @(Get-LabHosts)
 $aggrs = foreach ($n in @($vols.Aggregate | Sort-Object -Unique)) { Get-NcAggr $n }
+$diskTotalGB = ($aggrs | Measure-Object TotalSize -Sum).Sum / 1GB
+$diskFreeGB = ($aggrs | Measure-Object Available -Sum).Sum / 1GB
+if (-not (Test-Ontap)) {   # lab storage is the local datastore
+    $ds = @(Get-LabHosts | Get-Datastore | Where-Object { -not $Cfg.vcenter.vmDatastore -or $_.Name -eq $Cfg.vcenter.vmDatastore } | Sort-Object Id -Unique)
+    $diskTotalGB = ($ds | Measure-Object CapacityGB -Sum).Sum
+    $diskFreeGB = ($ds | Measure-Object FreeSpaceGB -Sum).Sum
+}
 $capacity = @{
     cpuUsedMhz  = ($hosts | Measure-Object CpuUsageMhz -Sum).Sum
     cpuTotalMhz = ($hosts | Measure-Object CpuTotalMhz -Sum).Sum
     memUsedGB   = [math]::Round(($hosts | Measure-Object MemoryUsageGB -Sum).Sum, 1)
     memTotalGB  = [math]::Round(($hosts | Measure-Object MemoryTotalGB -Sum).Sum, 1)
-    diskTotalGB = [math]::Round(($aggrs | Measure-Object TotalSize -Sum).Sum / 1GB)
-    diskFreeGB  = [math]::Round(($aggrs | Measure-Object Available -Sum).Sum / 1GB)
+    diskTotalGB = [math]::Round($diskTotalGB)
+    diskFreeGB  = [math]::Round($diskFreeGB)
 }
 [pscustomobject]@{ templates = $templates; instances = $instances; capacity = $capacity } | ConvertTo-Json -Depth 8 -Compress

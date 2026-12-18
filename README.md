@@ -483,6 +483,7 @@ Once everyone uses the new portal:
 | `site.name` | `vLab Portal` | portal name in the browser; admins can override it under **Settings** without a restart |
 | `vcenter.server`, `.cluster`, `.vswitch`, `.wanPortgroup`, `.vlanBase` | | see the greenfield table |
 | `vcenter.vswitchType` | `standard` | `distributed` when `vcenter.vswitch` is a distributed switch |
+| `vcenter.vmDatastore` | | Without ONTAP only: the datastore the built labs are on (LabBuilder's `lab_vm_datastore` in its main vars). Leave `ontap.cluster` empty and the portal turns cloning off: no catalog, copies, snapshots, rename or split. Built labs are listed, started, stopped and deleted as usual; deleting one deletes its VMs' files on this datastore. |
 | `vcenter.esxiHost` | | A standalone ESXi host with no vCenter: leave `vcenter.server` empty (or the same). Labs then go in resource pools instead of vApps, with no DRS rules, and always on standard switches. The same test as LabBuilder's `post`; the installer copies it from `esxi_hostname` (or `esxi_address`). |
 | `ontap.cluster`, `.svm`, `.datastore` | | see the greenfield table |
 | `ontap.junctionRoot` | `/<datastore>` | set only if lab volumes are junctioned somewhere else |

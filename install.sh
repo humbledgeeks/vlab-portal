@@ -70,7 +70,7 @@ info 'Image localhost/vlab-portal ready.'
 have="$(helper config </dev/null)"
 if [[ -n "$(value vcenter "$have")" ]]; then
   step 'Keeping existing settings (config.json)'
-  info "vCenter $(value vcenter "$have"); ONTAP $(value ontap "$have")"
+  o="$(value ontap "$have")"; info "vCenter $(value vcenter "$have"); ONTAP ${o:-none (cloning off)}"; unset o
   answers=""
 else
   step 'Lab infrastructure settings'
@@ -84,7 +84,7 @@ else
       while IFS='=' read -r k v; do [[ "$k" == logins ]] || printf '      %-13s %s\n' "$k" "$v"; done <<<"$found"
       if yes_no 'Use these for the portal?'; then preset="$found"; else LB_LOGINS=""; fi
     else
-      info "No vCenter or ESXi host in $LB_VARS (the portal needs one, and ONTAP); asking instead."
+      info "No vCenter or ESXi host in $LB_VARS (the portal needs one); asking instead."
       LB_LOGINS=""
     fi
     unset found
@@ -106,9 +106,17 @@ else
   add vswitch      'vSwitch for lab port groups: a standard vSwitch on every host of that cluster, or a distributed switch' 'vSwitch0'
   add wanPortgroup "Port group for the lab gateways' WAN side" 'VM Network'
   add vlanBase     'Lab VLANs are allocated above this number (your switches must trunk the range)' '1000'
-  add ontapCluster 'ONTAP cluster management address' ''
-  add svm          'ONTAP SVM that holds the lab volumes' ''
-  add datastore    'NFS datastore (from that SVM) whose junction holds the lab volumes' ''
+  # without ONTAP there is nothing to clone: built labs only, on a local datastore (LabBuilder's lab_vm_datastore)
+  nc="$(value ontapCluster "$preset")"
+  [[ -n "$nc" || -n "$(value vmDatastore "$preset")" ]] || nc="$(ask 'ONTAP cluster management address; leave empty for none (cloning off)' '')"
+  answers+="ontapCluster=$nc"$'\n'
+  if [[ -n "$nc" ]]; then
+    add svm          'ONTAP SVM that holds the lab volumes' ''
+    add datastore    'NFS datastore (from that SVM) whose junction holds the lab volumes' ''
+  else
+    add vmDatastore  'Datastore the built labs are on (LabBuilder lab_vm_datastore)' ''
+  fi
+  unset nc
   add firstId      'Lab copies are numbered after this' '1000'
   add autostart    'Start lab copies right after provisioning (true/false)' 'false'
   add rdpDomain    'Default RDP domain for lab jumphosts' 'lab'
@@ -147,7 +155,9 @@ if [[ $SKIP_CRED -eq 0 ]]; then
   fi
   vsphere="vCenter $(value vcenter "$have")|administrator@vsphere.local"
   [[ -z "$(value standalone "$have")" ]] || vsphere="ESXi host $(value vcenter "$have")|root"
-  for c in "vcenter|$vsphere" "ontap|ONTAP cluster $(value ontap "$have")|admin"; do
+  logins=("vcenter|$vsphere")
+  [[ -z "$(value ontap "$have")" ]] || logins+=("ontap|ONTAP cluster $(value ontap "$have")|admin")
+  for c in "${logins[@]}"; do
     IFS='|' read -r name what default_user <<<"$c"
     if [[ -f "$ROOT/data/$name.cred.xml" && "$(printf '%s\n' "$name" | helper credok)" == ok ]]; then
       info "Using the saved login for $what"
