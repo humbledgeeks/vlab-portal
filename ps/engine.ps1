@@ -119,6 +119,16 @@ function Remove-LabVolume([string]$name) {
     if ($v.State -ne 'offline') { $null = Set-NcVol -Name $name -Offline -VserverContext $svm }
     Remove-NcVol -Name $name -VserverContext $svm -Confirm:$false
 }
+function Remove-SpareAutoSnapshots([string]$template) {
+    # vlab_auto_ snapshots that no copy is made from any more. ONTAP keeps a deleted copy in its
+    # volume recovery queue for 12 hours, and that keeps its snapshot busy; a later run removes it.
+    # Snapshots under an hour old are left for a provision that may be about to clone one.
+    $cutoff = (Get-Date).AddHours(-1).ToString('yyyyMMdd-HHmmss')
+    foreach ($s in @(Get-NcSnapshot -Volume $template -Vserver $svm | Where-Object { $_.Name -match '^vlab_auto_(\d{8}-\d{6})$' -and $Matches[1] -lt $cutoff -and -not $_.Busy })) {
+        Remove-NcSnapshot -Volume $template -Snapshot $s.Name -VserverContext $svm -Confirm:$false
+        Say ":: removed unused snapshot $template@$($s.Name)"
+    }
+}
 function Assert-Clone([string]$name) {
     $v = Get-Vol $name
     if (-not $v) { throw "Volume $name does not exist." }
@@ -139,6 +149,7 @@ switch ($Action) {
         $srcApp = Get-VApp -Name $Template -ErrorAction SilentlyContinue
         if (-not $srcApp) { throw "Template $Template is not enabled (no vApp). Enable it first." }
 
+        Remove-SpareAutoSnapshots $Template
         $snap = Get-NcSnapshot -Volume $Template -Vserver $svm | Where-Object { $_.Name -eq 'master' }
         if (-not $snap) {
             $name = 'vlab_auto_' + (Get-Date -Format 'yyyyMMdd-HHmmss')
@@ -172,7 +183,7 @@ switch ($Action) {
     'kill' { Stop-LabVMs $Lab -Hard }
 
     'destroy' {
-        $null = Assert-Clone $Lab
+        $parent = (Assert-Clone $Lab).VolumeCloneAttributes.VolumeCloneParentAttributes.Name
         Stop-LabVMs $Lab -Hard
         Get-DrsRule -Cluster (Get-LabCluster) -Name $Lab -ErrorAction SilentlyContinue | Remove-DrsRule -Confirm:$false
         foreach ($vm in @(Get-LabVMs $Lab)) {
@@ -192,6 +203,7 @@ switch ($Action) {
         }
         Remove-LabVolume $Lab
         Say "Deleted FlexClone volume $Lab"
+        Remove-SpareAutoSnapshots $parent
     }
 
     'destroy-built' {
