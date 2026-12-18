@@ -27,7 +27,7 @@ foreach ($f in $FormerNames) { Assert-LabName $f }
 if ($Snapshot -and $Snapshot -notmatch '^[A-Za-z0-9_.:+-]{1,255}$') { throw "Invalid snapshot name '$Snapshot'." }
 $svm = $Cfg.ontap.svm
 
-Say "Connecting to $($Cfg.vcenter.server) and $($Cfg.ontap.cluster)..."
+Say "Connecting to $(Get-VIServerName) and $($Cfg.ontap.cluster)..."
 Connect-Lab
 
 function Get-Vol([string]$name) { Get-NcVol -Name $name -Vserver $svm -ErrorAction SilentlyContinue }
@@ -90,7 +90,7 @@ function New-LabNetworks([string]$from, [string]$to, $srcVMs) {
                 $stale.PortGroup | Remove-VirtualPortGroup -Confirm:$false
                 Say ":: removed stale port group $pgNew on $($stale.Host.Name)"
             }
-            foreach ($stale in @(Get-VDPortgroup -Name $pgNew -ErrorAction SilentlyContinue)) {
+            foreach ($stale in @(if (-not (Test-Standalone)) { Get-VDPortgroup -Name $pgNew -ErrorAction SilentlyContinue })) {
                 if (-not (Test-VDMarked $stale.Notes $to)) { throw "Distributed port group $pgNew already exists and was not made for $to." }
                 Remove-VDPortGroup -VDPortGroup $stale -Confirm:$false   # vCenter refuses while VMs are connected
                 Say ":: removed stale distributed port group $pgNew"
@@ -122,7 +122,7 @@ function Get-LabVSwitches([string]$name) {
 # (Repair-LabCopy, destroy), so it also must not be the start of another lab's name, nor start
 # with the name of a lab copy (destroying that copy would remove the new lab's port groups).
 function Assert-FreeName([string]$name) {
-    if (Get-VApp -Name $name -ErrorAction SilentlyContinue) { throw "A vApp named $name already exists." }
+    if (Get-LabContainer $name) { throw "A $(Get-LabContainerKind) named $name already exists." }
     foreach ($v in @(Get-NcVol -Name 'lab_*' -Vserver $svm)) {
         if ($v.Name -eq $name) { throw "A volume named $name already exists." }
         if ($v.Name.StartsWith($name)) { throw "$name is the start of the existing lab $($v.Name); choose another name." }
@@ -175,9 +175,9 @@ switch ($Action) {
         if (-not $tv) { throw "Template volume $Template not found on $svm." }
         if ($tv.VolumeCloneAttributes.VolumeCloneParentAttributes.Name) { throw "$Template is itself a lab copy." }
         if (Get-Vol $Lab) { throw "A volume named $Lab already exists." }
-        if (Get-VApp -Name $Lab -ErrorAction SilentlyContinue) { throw "A vApp named $Lab already exists." }
-        $srcApp = Get-VApp -Name $Template -ErrorAction SilentlyContinue
-        if (-not $srcApp) { throw "Template $Template is not enabled (no vApp). Enable it first." }
+        if (Get-LabContainer $Lab) { throw "A $(Get-LabContainerKind) named $Lab already exists." }
+        $srcApp = Get-LabContainer $Template
+        if (-not $srcApp) { throw "Template $Template is not enabled (no $(Get-LabContainerKind)). Enable it first." }
 
         Remove-SpareAutoSnapshots $Template
         $snap = Get-NcSnapshot -Volume $Template -Vserver $svm | Where-Object { $_.Name -eq 'master' }
@@ -191,8 +191,8 @@ switch ($Action) {
         $null = New-NcVolClone -CloneVolume $Lab -ParentVolume $Template -ParentSnapshot $snap.Name -JunctionPath $junction -Vserver $svm -VserverContext $svm
 
         $targetHost = Get-TargetHost
-        Say "Creating vApp $Lab (VMs on $($targetHost.Name))"
-        $vapp = New-VApp -Name $Lab -Location (Get-LabCluster)
+        Say "Creating $(Get-LabContainerKind) $Lab (VMs on $($targetHost.Name))"
+        $vapp = New-LabContainer $Lab
 
         New-LabNetworks $Template $Lab @($srcApp | Get-VM)
 
@@ -215,13 +215,13 @@ switch ($Action) {
     'destroy' {
         $parent = (Assert-Clone $Lab).VolumeCloneAttributes.VolumeCloneParentAttributes.Name
         Stop-LabVMs $Lab -Hard
-        Get-DrsRule -Cluster (Get-LabCluster) -Name $Lab -ErrorAction SilentlyContinue | Remove-DrsRule -Confirm:$false
+        if (-not (Test-Standalone)) { Get-DrsRule -Cluster (Get-LabCluster) -Name $Lab -ErrorAction SilentlyContinue | Remove-DrsRule -Confirm:$false }
         foreach ($vm in @(Get-LabVMs $Lab)) {
             Remove-VM -VM $vm -Confirm:$false               # inventory only; the files go with the volume
             Say ":: unregistered $($vm.Name)"
         }
-        $vapp = Get-VApp -Name $Lab -ErrorAction SilentlyContinue
-        if ($vapp) { Remove-VApp -VApp $vapp -Confirm:$false; Say "Removed vApp $Lab" }
+        $vapp = Get-LabContainer $Lab
+        if ($vapp) { Remove-LabContainer $vapp; Say "Removed $(Get-LabContainerKind) $Lab" }
         foreach ($p in @(Get-PortGroupsLike "${Lab}_")) {
             $p.PortGroup | Remove-VirtualPortGroup -Confirm:$false
             Say ":: removed port group $($p.PortGroup.Name) on $($p.Host.Name)"
@@ -251,7 +251,7 @@ switch ($Action) {
             Remove-VM -VM $vm -Confirm:$false               # inventory only; the files go with the volume
             Say ":: unregistered $($vm.Name)"
         }
-        if ($parts.VApp) { Remove-VApp -VApp $parts.VApp -Confirm:$false; Say "Removed vApp $Lab" }
+        if ($parts.VApp) { Remove-LabContainer $parts.VApp; Say "Removed $(Get-LabContainerKind) $Lab" }
         foreach ($p in $parts.Networks) {
             $p.PortGroup | Remove-VirtualPortGroup -Confirm:$false
             Say ":: removed port group $($p.PortGroup.Name) on $($p.Host.Name)"
@@ -259,7 +259,7 @@ switch ($Action) {
         Remove-LabVDNetworks $parts.VDNetworks
         if ($parts.ISOs.Count) {
             $files = Get-View (Get-View ServiceInstance).Content.FileManager
-            $dc = (Get-LabCluster | Get-Datacenter).ExtensionData.MoRef
+            $dc = (Get-LabDatacenter).ExtensionData.MoRef
             foreach ($iso in $parts.ISOs) { $files.DeleteDatastoreFile($iso, $dc); Say ":: deleted $iso" }
         }
         if ($parts.Datastore) {
@@ -290,7 +290,7 @@ switch ($Action) {
         $v = Assert-Clone $Lab
         if (-not $Template) { $Template = $v.VolumeCloneAttributes.VolumeCloneParentAttributes.Name }
         if (-not (Get-NcSnapshot -Volume $Lab -Vserver $svm | Where-Object Name -eq $Snapshot)) { throw "Snapshot $Snapshot not found on $Lab." }
-        $vapp = Get-VApp -Name $Lab
+        $vapp = Get-LabContainer $Lab
         Say 'Powering off'
         Stop-LabVMs $Lab -Hard
         Say 'Removing VMs from inventory (files stay on the volume)'
@@ -316,14 +316,14 @@ switch ($Action) {
         if (-not $NewName -or $NewName -eq $Lab) { throw 'lab-rename needs a different -NewName.' }
         Assert-FreeName $NewName
         if ($Lab.StartsWith($NewName) -or $NewName.StartsWith($Lab)) { throw "One of $Lab and $NewName starts with the other; choose another name." }
-        $vapp = Get-VApp -Name $Lab -ErrorAction SilentlyContinue
-        if (-not $vapp) { throw "$Lab has no vApp in vCenter." }
+        $vapp = Get-LabContainer $Lab
+        if (-not $vapp) { throw "$Lab has no $(Get-LabContainerKind)." }
 
         Say 'Powering off'
         Stop-LabVMs $Lab -Hard
         Say 'Removing VMs from inventory (files stay on the volume)'
         foreach ($vm in @(Get-LabVMs $Lab)) { Remove-VM -VM $vm -Confirm:$false; Say ":: $($vm.Name)" }
-        Get-DrsRule -Cluster (Get-LabCluster) -Name $Lab -ErrorAction SilentlyContinue | Remove-DrsRule -Confirm:$false
+        if (-not (Test-Standalone)) { Get-DrsRule -Cluster (Get-LabCluster) -Name $Lab -ErrorAction SilentlyContinue | Remove-DrsRule -Confirm:$false }
 
         Say 'Renaming networks'
         # a standard vSwitch can't be renamed: build its twin under the new name, then remove it
@@ -362,8 +362,8 @@ switch ($Action) {
         $null = Dismount-NcVol -Name $Lab -VserverContext $svm
         $null = Rename-NcVol -Name $Lab -NewName $NewName -VserverContext $svm
         $null = Mount-NcVol -Name $NewName -JunctionPath ((Get-JunctionRoot) + '/' + $NewName) -VserverContext $svm
-        $vapp = Set-VApp -VApp $vapp -Name $NewName
-        Say "Renamed vApp to $NewName"
+        $vapp = Rename-LabContainer $vapp $NewName
+        Say "Renamed $(Get-LabContainerKind) to $NewName"
 
         Say 'Registering VMs'
         Register-LabVMsWait $NewName $vapp
@@ -378,8 +378,8 @@ switch ($Action) {
         $null = Assert-Clone $Lab
         if (-not $NewName) { throw 'lab-split needs -NewName.' }
         Assert-FreeName $NewName
-        $srcApp = Get-VApp -Name $Lab -ErrorAction SilentlyContinue
-        if (-not $srcApp) { throw "$Lab has no vApp in vCenter." }
+        $srcApp = Get-LabContainer $Lab
+        if (-not $srcApp) { throw "$Lab has no $(Get-LabContainerKind)." }
         $srcVMs = @($srcApp | Get-VM)
 
         $running = @($srcVMs | Where-Object { $_.PowerState -eq 'PoweredOn' }).Count
@@ -423,8 +423,8 @@ switch ($Action) {
             Remove-NcSnapshot -Volume $NewName -Snapshot $s.Name -VserverContext $svm -Confirm:$false
         }
 
-        Say "Creating vApp $NewName"
-        $vapp = New-VApp -Name $NewName -Location (Get-LabCluster)
+        Say "Creating $(Get-LabContainerKind) $NewName"
+        $vapp = New-LabContainer $NewName
         New-LabNetworks $Lab $NewName $srcVMs
         Say 'Registering VMs'
         Register-LabVMsWait $NewName $vapp
@@ -448,18 +448,18 @@ switch ($Action) {
             $null = Mount-NcVol -Name $Lab -JunctionPath ((Get-JunctionRoot) + '/' + $Lab) -VserverContext $svm
             Say "Mounted $Lab"
         }
-        $vapp = Get-VApp -Name $Lab -ErrorAction SilentlyContinue
-        if (-not $vapp) { $vapp = New-VApp -Name $Lab -Location (Get-LabCluster); Say "Created vApp $Lab" }
+        $vapp = Get-LabContainer $Lab
+        if (-not $vapp) { $vapp = New-LabContainer $Lab; Say "Created $(Get-LabContainerKind) $Lab" }
         if (@($vapp | Get-VM).Count) { Say 'VMs already registered.' } else { Register-LabVMs $Lab $vapp (Get-TargetHost) }
     }
 
     'template-disable' {
-        # Removes the template vApp from vCenter only. Volume, snapshots and port groups stay.
-        $vapp = Get-VApp -Name $Lab -ErrorAction SilentlyContinue
+        # Removes the template vApp (resource pool) from the inventory only. Volume, snapshots and port groups stay.
+        $vapp = Get-LabContainer $Lab
         if (-not $vapp) { Say 'Already disabled.'; break }
         Stop-LabVMs $Lab -Hard
-        Remove-VApp -VApp $vapp -Confirm:$false
-        Say "Removed vApp $Lab from vCenter (volume kept). Enable re-imports it."
+        Remove-LabContainer $vapp
+        Say "Removed $(Get-LabContainerKind) $Lab from the inventory (volume kept). Enable re-imports it."
     }
 
     'template-master' {
