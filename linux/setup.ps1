@@ -49,7 +49,9 @@ switch ($Action) {
             $cfg = [pscustomobject][ordered]@{
                 port = [int]$s.port; inventoryIntervalSec = 60; maxConcurrentJobs = 2; secureCookies = $false
                 site    = [pscustomobject][ordered]@{ name = $(if ($s.siteName) { $s.siteName } else { 'vLab Portal' }) }
-                vcenter = [pscustomobject][ordered]@{ server = $s.vcenter; cluster = $s.cluster; vswitch = $s.vswitch; wanPortgroup = $s.wanPortgroup; vlanBase = [int]$s.vlanBase }
+                vcenter = [pscustomobject][ordered]@{ server = $s.vcenter; cluster = $s.cluster; vswitch = $s.vswitch
+                                                       vswitchType = $(if ($s.vswitchType -eq 'distributed') { 'distributed' } else { 'standard' })
+                                                       wanPortgroup = $s.wanPortgroup; vlanBase = [int]$s.vlanBase }
                 ontap   = [pscustomobject][ordered]@{ cluster = $s.ontapCluster; svm = $s.svm; datastore = $s.datastore; junctionRoot = '' }
                 labs    = [pscustomobject][ordered]@{ firstId = [int]$s.firstId; autostart = ("$($s.autostart)" -eq 'true'); maxSnapshotsPerLab = 5 }
                 rdp     = [pscustomobject][ordered]@{ domain = $s.rdpDomain; user = $s.rdpUser; password = $s.rdpPassword }
@@ -101,7 +103,7 @@ switch ($Action) {
     'labbuilder' {
         $v = Read-LabBuilderVars
         # portal setting = LabBuilder variable
-        $map = [ordered]@{ vcenter = 'vcenter_address'; cluster = 'vcenter_cluster'; vswitch = 'esxi_vswitch'; wanPortgroup = 'vm_network'
+        $map = [ordered]@{ vcenter = 'vcenter_address'; cluster = 'vcenter_cluster'; vswitch = 'esxi_vswitch'; vswitchType = 'vswitch_type'; wanPortgroup = 'vm_network'
                            vlanBase = 'vlan_start'; ontapCluster = 'ontap_address'; svm = 'ontap_svm_name'; datastore = 'ontap_vol_labs' }
         foreach ($k in $map.Keys) { if ($v[$map[$k]]) { "$k=$($v[$map[$k]])" } }
         "logins=$((@('vcenter', 'ontap') | Where-Object { $v["${_}_username"] -and $v["${_}_password"] }) -join ',')"

@@ -50,13 +50,77 @@ function Get-PortGroupsLike([string]$prefix) {
     }
 }
 
-# All VLAN IDs in use on the lab vSwitch of any host (avoid reusing one anywhere).
+# vcenter.vswitchType (LabBuilder's vswitch_type): 'standard' puts a copy's port groups on the standard
+# vSwitch vcenter.vswitch of every host; 'distributed' makes distributed port groups on the distributed switch
+# vcenter.vswitch instead.
+function Test-Distributed { "$($Cfg.vcenter.vswitchType)" -eq 'distributed' }
+
+# Distributed port groups and switches are shared by every host, so they carry a mark naming the lab they
+# were made for ("vLab Portal <lab>", or LabBuilder's "LabBuilder <lab>"). Only marked ones are changed or removed.
+function Get-VDMark([string]$lab) { "vLab Portal $lab" }
+function Test-VDMarked([string]$mark, [string]$lab) { $mark -ceq "vLab Portal $lab" -or $mark -ceq "LabBuilder $lab" }
+
+# Lab $name's distributed networks: its own switches (marked; LabBuilder makes one for labs with their own
+# VLANs), and its marked port groups named $name or ${name}_* on other switches.
+function Get-LabVDNetworks([string]$name) {
+    $switches = @(Get-VDSwitch -ErrorAction SilentlyContinue | Where-Object { Test-VDMarked $_.ExtensionData.Config.Contact.Name $name })
+    $pgs = @(Get-VDPortgroup -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Name -eq $name -or $_.Name -like "${name}_*") -and (Test-VDMarked $_.Notes $name) -and $switches.Id -notcontains $_.VDSwitch.Id })
+    [pscustomobject]@{ Portgroups = $pgs; Switches = $switches }
+}
+
+# Removes what Get-LabVDNetworks found. vCenter refuses while a VM is still connected.
+function Remove-LabVDNetworks($nets) {
+    foreach ($pg in $nets.Portgroups) { Remove-VDPortGroup -VDPortGroup $pg -Confirm:$false; Say ":: removed distributed port group $($pg.Name)" }
+    foreach ($vds in $nets.Switches) { Remove-VDSwitch -VDSwitch $vds -Confirm:$false; Say ":: removed distributed switch $($vds.Name)" }
+}
+
+# A distributed port group set up like LabBuilder's: static binding, VLAN $vlan (4095: trunk of all VLANs),
+# MAC changes and forged transmits allowed and MAC learning on (nested hosts and simulators need them).
+function New-LabVDPortgroup($vds, [string]$name, [int]$vlan, [string]$lab) {
+    $port = New-Object VMware.Vim.VMwareDVSPortSetting
+    if ($vlan -eq 4095) {
+        $range = New-Object VMware.Vim.NumericRange; $range.Start = 0; $range.End = 4094
+        $port.Vlan = New-Object VMware.Vim.VmwareDistributedVirtualSwitchTrunkVlanSpec; $port.Vlan.VlanId = @($range)
+    } else {
+        $port.Vlan = New-Object VMware.Vim.VmwareDistributedVirtualSwitchVlanIdSpec; $port.Vlan.VlanId = $vlan
+    }
+    $learn = New-Object VMware.Vim.DVSMacLearningPolicy
+    $learn.Enabled = $true; $learn.AllowUnicastFlooding = $true; $learn.Limit = 4096; $learn.LimitPolicy = 'DROP'
+    $port.MacManagementPolicy = New-Object VMware.Vim.DVSMacManagementPolicy
+    $port.MacManagementPolicy.AllowPromiscuous = $false; $port.MacManagementPolicy.MacChanges = $true
+    $port.MacManagementPolicy.ForgedTransmits = $true; $port.MacManagementPolicy.MacLearningPolicy = $learn
+    $spec = New-Object VMware.Vim.DVPortgroupConfigSpec
+    $spec.Name = $name; $spec.Type = 'earlyBinding'; $spec.NumPorts = 8; $spec.AutoExpand = $true
+    $spec.Description = Get-VDMark $lab; $spec.DefaultPortConfig = $port
+    $vds.ExtensionData.AddDVPortgroup(@($spec))
+}
+
+# The VLAN of a distributed port group: its ID, or 4095 for a trunk.
+function Get-VDVlan($pg) {
+    $id = $pg.ExtensionData.Config.DefaultPortConfig.Vlan.VlanId
+    if ($id -is [int]) { return $id } else { return 4095 }
+}
+
+# All VLAN IDs in use on any host's standard vSwitches or any distributed switch (avoid reusing one anywhere).
 function Get-UsedVlans {
     $used = @{}
     foreach ($h in Get-VMHost) {
         $h | Get-VirtualPortGroup -Standard -ErrorAction SilentlyContinue | ForEach-Object { $used[[int]$_.VLanId] = $true }
     }
+    foreach ($pg in @(Get-VDPortgroup -ErrorAction SilentlyContinue)) {
+        $id = $pg.ExtensionData.Config.DefaultPortConfig.Vlan.VlanId
+        if ($id -is [int]) { $used[$id] = $true }   # a trunk has ranges instead
+    }
     return $used
+}
+
+# Connects a network adapter to the network named $name: the distributed port group of that name if there
+# is one, else the standard port group.
+function Set-LabNic($nic, [string]$name) {
+    $dv = @(Get-VDPortgroup -Name $name -ErrorAction SilentlyContinue)
+    if ($dv.Count) { $null = $nic | Set-NetworkAdapter -Portgroup $dv[0] -Confirm:$false }
+    else { $null = $nic | Set-NetworkAdapter -NetworkName $name -Confirm:$false }
 }
 
 # Re-registers every VM found in the lab's folder on the datastore into the vApp.
@@ -112,12 +176,12 @@ function Repair-LabCopy([string]$copy, [string]$template) {
             if ($net -like "$template*") {
                 $target = $copy + $net.Substring($template.Length)
                 if ($nic.NetworkName -ne $target) {
-                    $null = $nic | Set-NetworkAdapter -NetworkName $target -Confirm:$false
+                    Set-LabNic $nic $target
                     Say ":: $($vm.Name): $net -> $target"
                 }
             } elseif ($isGateway -and -not $wanDone) {
                 if ($net -ne $Cfg.vcenter.wanPortgroup) {
-                    $null = $nic | Set-NetworkAdapter -NetworkName $Cfg.vcenter.wanPortgroup -Confirm:$false
+                    Set-LabNic $nic $Cfg.vcenter.wanPortgroup
                     Say ":: $($vm.Name): WAN $net -> $($Cfg.vcenter.wanPortgroup)"
                 }
                 $wanDone = $true
@@ -137,7 +201,7 @@ function Repair-LabCopy([string]$copy, [string]$template) {
         }
         $null = $vm | New-AdvancedSetting -Name uuid.action -Value keep -Confirm:$false -Force -WarningAction SilentlyContinue
     }
-    # keep a copy's VMs on one host (internal lab networks are host-local port groups)
+    # keep a copy's VMs on one host (internal lab networks can be host-local port groups or a switch without uplinks)
     $cluster = Get-LabCluster
     Get-DrsRule -Cluster $cluster -Name $copy -ErrorAction SilentlyContinue | Remove-DrsRule -Confirm:$false
     if ($vms.Count -gt 1) { $null = New-DrsRule -Cluster $cluster -Name $copy -KeepTogether $true -VM (Get-LabVMs $copy) }
@@ -175,6 +239,7 @@ function Get-BuiltLab([string]$name) {
         if (-not (& $onLab (& $path $vm))) { throw "VM $($vm.Name) is stored outside the lab ($(& $path $vm)); refusing." }
     }
     $networks = @(Get-PortGroupsLike $name | Where-Object { & $mine $_.PortGroup.Name })
+    $vdNetworks = Get-LabVDNetworks $name
     $others = @($all | Where-Object { $vms.Id -notcontains $_.Id })
     $attached = @($others | Get-NetworkAdapter | Where-Object { & $mine $_.NetworkName })
     if ($attached.Count) { throw "Other VMs use this lab's networks ($(@($attached.Parent.Name | Sort-Object -Unique) -join ', ')); disconnect them first." }
@@ -189,7 +254,7 @@ function Get-BuiltLab([string]$name) {
     }
     $cluster = Get-LabCluster
     [pscustomobject]@{
-        VMs = $vms; VApp = $vapp; Networks = $networks; ISOs = $isos; Datastore = $datastore; Volume = $volume
+        VMs = $vms; VApp = $vapp; Networks = $networks; VDNetworks = $vdNetworks; ISOs = $isos; Datastore = $datastore; Volume = $volume
         Rules = @(Get-DrsVMHostRule -Cluster $cluster | Where-Object { $_.Name -eq "${name}_drs" })
         Groups = @(Get-DrsClusterGroup -Cluster $cluster | Where-Object { $_.Name -in "${name}_vms", "${name}_host" })
     }
