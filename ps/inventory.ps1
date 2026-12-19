@@ -8,7 +8,7 @@ $vols = @(Get-NcVol -Name 'lab_*' -Vserver $svm)
 $vapps = @{}
 foreach ($a in @(Get-LabContainers | Where-Object { $_.Name -like 'lab_*' })) {
     $vms = @($a | Get-VM)
-    $gw = $vms | Where-Object { $_.Name -like '*gateway*' } | Select-Object -First 1
+    $gw = Select-Gateway $vms | Select-Object -First 1
     $ip = $null
     if ($gw -and $gw.Guest.IPAddress) { $ip = @($gw.Guest.IPAddress | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' })[0] }
     $list = @($vms | Sort-Object Name | ForEach-Object {
