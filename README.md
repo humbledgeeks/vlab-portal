@@ -501,9 +501,10 @@ Stop-ScheduledTask 'vLab Portal'; Start-ScheduledTask 'vLab Portal'
 
 ## Update, backup, uninstall
 
-* **Update**: `cd C:\vlab-portal; .\update.ps1` (elevated). It runs `git pull`, backs up `data\portal.db`, runs `npm ci` and restarts the portal.
+* **Update**: `cd C:\vlab-portal; .\update.ps1` (elevated). It runs `git pull` and `npm ci`, stops the portal, backs up `data\portal.db` and starts the portal.
 * **Backup**: copy `data\` (database and credentials), `catalog\` and `config.json`.
-* **Move to a new server**: install there, stop the task, copy `data\portal.db` and `catalog\` across, start the task. Credentials must be re-entered on the new server, since they are encrypted per machine and account.
+* **Restore a backup** that an update made: stop the portal, delete `portal.db`, `portal.db-wal` and `portal.db-shm` in `data`, copy `portal-<time>.db.bak` to `portal.db` and, if there is one, `portal-<time>.db.bak-wal` to `portal.db-wal`, and start the portal. The `-wal` file holds the latest changes.
+* **Move to a new server**: install there, stop the task, copy `data\portal.db`, `data\portal.db-wal` and `catalog\` across, start the task. Credentials must be re-entered on the new server, since they are encrypted per machine and account.
 * **Uninstall**: `.\uninstall.ps1` removes the boot task and firewall rule and keeps `data\`. Add `-RemoveData` to delete users and history. Labs, vCenter and ONTAP are untouched.
 * **On Linux**: `./update.sh` runs `git pull`, rebuilds the image, backs up `data/portal.db` and restarts the portal. `./uninstall.sh` removes the service and the image and keeps `data/`; add `--remove-data` to delete users and history. Backup is the same three things. Coming from a version without LabBuilder builds, run `./install.sh --labbuilder-vars <file>` after the update to set them up.
 
