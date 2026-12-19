@@ -191,12 +191,21 @@ function Get-LabVMs([string]$labName) {
     return @($byId.Values)
 }
 
+# The gateway among a lab's VMs: the one named gateway or <lab>_gateway, as LabBuilder names it. Only without
+# one, any VM with gateway in its name: the lab's own name can have that word too, and then every VM has it.
+function Select-Gateway($vms) {
+    $named = @($vms | Where-Object { $_.Name -match '(^|_)gateway$' })
+    if ($named.Count) { return $named }
+    return @($vms | Where-Object { $_.Name -like '*gateway*' })
+}
+
 # Makes a lab copy's VMs use the copy's own names, networks, serial pipes and uuid policy.
 # Idempotent: run after provisioning and again after every restore (a restored .vmx
 # may point at the template's networks again).
 function Repair-LabCopy([string]$copy, [string]$template) {
     $vapp = Get-LabContainer $copy
     $vms = @(Get-LabVMs $copy)
+    $gateways = @(Select-Gateway $vms)
     foreach ($vm in $vms) {
         if ($vm.ExtensionData.ResourcePool.Value -ne $vapp.ExtensionData.MoRef.Value) {
             Move-IntoLabContainer $vapp $vm
@@ -208,7 +217,7 @@ function Repair-LabCopy([string]$copy, [string]$template) {
             $vm = Set-VM -VM $vm -Name ($copy + $old.Substring($template.Length)) -Confirm:$false
             Say ":: renamed $old -> $($vm.Name)"
         }
-        $isGateway = $vm.Name -like '*gateway*'
+        $isGateway = $gateways.Id -contains $vm.Id
         $wanDone = $false
         foreach ($nic in @($vm | Get-NetworkAdapter)) {
             $net = $nic.NetworkName
