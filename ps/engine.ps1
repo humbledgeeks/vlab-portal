@@ -63,7 +63,8 @@ function New-LabNetworks([string]$from, [string]$to, $srcVMs) {
     } elseif ($trunked.Count) {
         Say "$from uses trunked port groups: creating private vSwitches"
         $first = $true
-        foreach ($vs in @($srcVMs | Where-Object { $_.Name -notlike '*gateway*' } | Get-VirtualSwitch | Sort-Object Name -Unique)) {
+        $gateways = @(Select-Gateway $srcVMs)
+        foreach ($vs in @($srcVMs | Where-Object { $gateways.Id -notcontains $_.Id } | Get-VirtualSwitch | Sort-Object Name -Unique)) {
             # the first internal vSwitch is named after the lab; any others keep the old naming
             $vsNew = if ($first) { $to }
                      elseif ($vs.Name -like "$from*") { $to + $vs.Name.Substring($from.Length) }

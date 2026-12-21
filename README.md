@@ -375,7 +375,7 @@ A template is anything the engine can clone. Labs built with [LabBuilder](https:
 2. The lab's VM folders inside it.
 3. A vApp named `lab_<name>` with those VMs. **Enable (import)** creates it.
 4. Port groups `lab_<name>_net1`, `_net2`, … for the lab's internal networks. Copies get their own `lab_<name>_<n>_net1`, … on free VLANs.
-5. A VM whose name contains `gateway`. Its first network card that isn't on a lab network is connected to the WAN port group, and its first IP is used for **Connect**.
+5. A VM named `gateway` or `lab_<name>_gateway` (without one, a VM whose name contains `gateway`). Its first network card that isn't on a lab network is connected to the WAN port group, and its first IP is used for **Connect**.
 6. Optional: a `master` snapshot. Copies are cloned from it; without one, the engine snapshots the template at provision time.
 7. Optional: `catalog\lab_<name>.jpg` or `.png` (picture), a line in `catalog\descriptions.tbl` (text) and `lab_<name>.conf` (RDP login, below).
 
