@@ -58,6 +58,9 @@ const routes = [
   [/^#\/?$/, viewDashboard],
   [/^#\/catalog$/, viewCatalog],
   [/^#\/catalog\/([\w.-]+)$/, viewTemplate, false, true],
+  [/^#\/blueprints$/, viewBlueprints],
+  [/^#\/blueprints\/new$/, () => viewComposer(), false, true],
+  [/^#\/blueprints\/edit\/([\w.-]+)$/, viewComposer, false, true],
   [/^#\/labs$/, viewLabs],
   [/^#\/labs\/([\w.-]+)$/, viewLab],
   [/^#\/jobs$/, viewJobs],
@@ -107,7 +110,7 @@ function renderChrome(hash) {
   $('#site-name').textContent = site;
   document.title = site;
   $('#who-name').textContent = state.me.user.displayName || state.me.user.username;
-  const links = [['#/', 'Dashboard'], ['#/catalog', 'Catalog'], ['#/labs', isAdmin() ? 'All labs' : 'My labs'], ['#/jobs', 'Activity']];
+  const links = [['#/', 'Dashboard'], ['#/labs', 'My labs'], ...(state.me.site.cloning ? [['#/catalog', 'Catalog']] : []), ...(state.me.user.mayBuild ? [['#/blueprints', 'Blueprints']] : []), ['#/jobs', 'Activity']];
   if (isAdmin()) links.push(['#/admin/users', 'Users'], ['#/admin/audit', 'Audit log'], ['#/admin/settings', 'Settings']);
   if (state.me.user.mustChangePassword) links.length = 0;
   $('#nav').replaceChildren(...links.map(([href, label]) => {
@@ -126,11 +129,11 @@ function pageHead(title, subtitle, ...tools) {
 // ---------- formatting ----------
 function statusPill(status, job) {
   if (job) return h('span', { class: 'pill warn busy' }, jobLabel(job.action) + '…');
-  const map = { Started: ['ok', 'Running'], Stopped: ['idle', 'Stopped'], Disabled: ['idle', 'Not imported'], Provisioning: ['warn busy', 'Provisioning'] };
+  const map = { Started: ['ok', 'Running'], Stopped: ['idle', 'Stopped'], Disabled: ['idle', 'Not imported'], Provisioning: ['warn busy', 'Provisioning'], Incomplete: ['bad', 'Incomplete'] };
   const [cls, label] = map[status] || ['warn', status || 'Unknown'];
   return h('span', { class: 'pill ' + cls }, label);
 }
-const JOB_LABELS = { provision: 'Provisioning', start: 'Starting', stop: 'Shutting down', kill: 'Powering off', destroy: 'Destroying',
+const JOB_LABELS = { 'lab-build': 'Building', provision: 'Provisioning', start: 'Starting', stop: 'Shutting down', kill: 'Powering off', destroy: 'Destroying', 'destroy-built': 'Destroying',
   'lab-snapshot': 'Taking snapshot', 'lab-restore': 'Restoring', 'lab-snapdelete': 'Deleting snapshot',
   'lab-rename': 'Renaming', 'lab-split': 'Split cloning',
   'template-enable': 'Enabling', 'template-disable': 'Disabling', 'template-master': 'Snapshotting template' };
@@ -147,6 +150,11 @@ function when(sqlTime) {
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
   return d.toLocaleString();
+}
+const dayOf = (sqlTime) => new Date(sqlTime.replace(' ', 'T') + 'Z').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+function daysLeft(sqlTime) {
+  const n = Math.ceil((new Date(sqlTime.replace(' ', 'T') + 'Z') - Date.now()) / 86400000);
+  return n <= 0 ? 'today' : n === 1 ? 'within a day' : `in ${n} days`;
 }
 function diagram(template, hasDiagram) {
   return hasDiagram
@@ -218,10 +226,10 @@ function labButtons(lab, compact) {
   const running = lab.status === 'Started';
   return [
     running ? connectButton(lab, compact, false) : null,
-    !running ? h('button', { class: cls, disabled: busy, onclick: () => labAction(lab, 'start') }, 'Start') : null,
+    !running && lab.status !== 'Incomplete' ? h('button', { class: cls, disabled: busy || lab.expired, title: lab.expired ? 'This lab has expired' : null, onclick: () => labAction(lab, 'start') }, 'Start') : null,
     running ? h('button', { class: cls, disabled: busy, onclick: () => labAction(lab, 'stop') }, 'Shut down') : null,
     running ? h('button', { class: cls + ' danger', disabled: busy, onclick: () => labAction(lab, 'kill') }, 'Power off') : null,
-    compact ? h('a', { class: cls, href: `#/labs/${encodeURIComponent(lab.name)}` }, 'Snapshots') : null,
+    compact ? h('a', { class: cls, href: `#/labs/${encodeURIComponent(lab.name)}` }, lab.built ? 'Open' : 'Snapshots') : null,
     h('button', { class: cls + ' danger', disabled: busy, onclick: () => labAction(lab, 'destroy') }, 'Destroy'),
   ];
 }
@@ -267,7 +275,7 @@ async function viewDashboard() {
   };
   const tile = (label, value, sub, m) => h('div', { class: 'card tile' }, h('div', { class: 'label' }, label), h('div', { class: 'value' }, value), sub ? h('div', { class: 'sub' }, sub) : null, m || null);
   const tiles = [
-    tile(isAdmin() ? 'Lab copies' : 'Your labs', String(inv.labs.length), inv.quota.max != null ? `limit ${inv.quota.max}` : 'all users'),
+    tile(isAdmin() ? 'All labs' : 'Your labs', String(inv.labs.length), inv.quota.max != null ? `limit ${inv.quota.max}` : 'all users'),
     tile('Running now', String(running), `${inv.labs.length - running} stopped`),
   ];
   if (c) {
@@ -279,13 +287,14 @@ async function viewDashboard() {
   const jobs = await api('/api/jobs?hours=8&limit=50');
   render(
     pageHead(`Welcome, ${state.me.user.displayName || state.me.user.username}`, inv.updatedAt ? `Status updated ${when(inv.updatedAt.replace('T', ' ').replace(/\..*/, ''))}` : null,
-      h('a', { class: 'btn primary', href: '#/catalog' }, 'Browse catalog')),
+      getLab('Browse catalog')),
     inventoryNotice(inv),
     h('div', { class: 'tiles' }, tiles),
-    h('div', { class: 'section' }, h('h2', {}, isAdmin() ? 'Lab copies' : 'Your labs'),
+    extensionRequests(inv.labs),
+    h('div', { class: 'section' }, h('h2', {}, isAdmin() ? 'All labs' : 'Your labs'),
       inv.labs.length ? labsTable(inv.labs.slice(0, 8), true)
-        : h('div', { class: 'card empty' }, h('h2', {}, 'No labs yet'), h('p', {}, 'Pick one from the catalog to get your own copy.'),
-          h('a', { class: 'btn primary', href: '#/catalog' }, 'Open catalog'))),
+        : h('div', { class: 'card empty' }, h('h2', {}, 'No labs yet'), state.me.site.cloning ? h('p', {}, 'Pick one from the catalog to get your own copy.') : null,
+          getLab('Open catalog'))),
     h('div', { class: 'section' }, h('h2', {}, 'Recent activity (last 8 hours)'),
       jobsTable(jobs, h('span', {}, 'Nothing in the last 8 hours. ', h('a', { href: '#/jobs' }, 'See all activity')))));
   every(15000, () => { if (location.hash === '#/' || location.hash === '') softRefresh(viewDashboard); });
@@ -308,13 +317,70 @@ function labsTable(labs, compact) {
     h('thead', {}, h('tr', {}, h('th', {}, 'Lab'), h('th', {}, 'Status'), h('th', {}, 'Gateway'), admin ? h('th', {}, 'Owner') : null, h('th', { class: 'right' }, ''))),
     h('tbody', {}, labs.map((l) => h('tr', {},
       h('td', {}, h('a', { class: 'lab-name', href: `#/labs/${encodeURIComponent(l.name)}` }, l.name), h('div', { class: 'lab-sub' }, l.description || l.template)),
-      h('td', {}, statusPill(l.status, l.job), l.job ? h('div', {}, h('a', { class: 'lab-sub', href: `#/jobs/${l.job.id}` }, 'view progress')) : null),
+      h('td', {}, statusPill(l.status, l.job), buildFailedNote(l), expiryNote(l), l.job ? h('div', {}, h('a', { class: 'lab-sub', href: `#/jobs/${l.job.id}` }, 'view progress')) : null),
       h('td', { class: 'mono' }, l.gatewayIp || '—'),
       admin ? h('td', {}, compact ? (l.owner ? l.owner.username : h('span', { class: 'muted' }, 'unassigned')) : ownerSelect(l)) : null,
-      h('td', {}, h('div', { class: 'actions' }, labButtons(l, true), admin && !compact ? labMenu(l) : null)))))));
+      h('td', {}, h('div', { class: 'actions' }, labButtons(l, true), admin && !compact && !l.built ? labMenu(l) : null)))))));
 }
 
-// admin: Manage menu for a lab copy (All labs and the lab page)
+// a lab whose build stopped part-way can be missing VMs or settings
+const buildFailedNote = (lab) => (lab.buildFailed ? h('div', { class: 'lab-sub' }, 'the build failed; this lab is incomplete') : null);
+
+// users' labs expire: when, and what happens then
+function expiryNote(lab) {
+  if (!lab.expiresAt) return null;
+  const pending = lab.extension.status === 'pending';
+  return h('div', { class: lab.expired ? 'error-text' : 'lab-sub' },
+    !lab.expired ? `expires ${daysLeft(lab.expiresAt)}`
+      : pending ? 'expired' : `expired${lab.deleteAt ? `; will be deleted ${daysLeft(lab.deleteAt)}` : ''}`,
+    pending ? '; more time requested' : lab.extension.status === 'declined' ? '; more time was declined' : null);
+}
+
+function requestExtension(lab) {
+  const reason = h('textarea', { maxlength: 300, placeholder: 'e.g. The customer demo moved to next month' });
+  const d = dialog(`More time for ${lab.name}`, h('div', {},
+    h('label', { class: 'field' }, h('span', {}, 'Why do you need this lab for longer?'), reason),
+    h('p', { class: 'muted' }, 'An administrator decides. The lab is not deleted while your request is waiting.')), [
+    h('button', { class: 'btn', onclick: () => d.close() }, 'Cancel'),
+    h('button', { class: 'btn primary', onclick: async () => {
+      try { await api(`/api/labs/${encodeURIComponent(lab.name)}/extension`, { method: 'POST', body: { reason: reason.value } }); d.close(); toast('Request sent'); route(); }
+      catch (e) { toast(e.message, true); }
+    } }, 'Send request')]);
+  reason.focus();
+}
+
+// admin: approve or decline a request for more time
+function decideExtension(lab) {
+  const days = h('input', { type: 'number', min: 1, max: 365, value: 30 });
+  const send = async (approve) => {
+    try {
+      const r = await api(`/api/labs/${encodeURIComponent(lab.name)}/extension`, { method: 'PUT', body: { approve, days: Number(days.value) } });
+      d.close(); toast(approve ? `${lab.name} now expires ${dayOf(r.expiresAt)}` : 'Request declined'); route();
+    } catch (e) { toast(e.message, true); }
+  };
+  const d = dialog(`More time for ${lab.name}`, h('div', {},
+    h('p', {}, h('b', {}, lab.owner.username), ` asks: ${lab.extension.reason}`),
+    h('p', { class: 'muted' }, lab.expired ? `It expired on ${dayOf(lab.expiresAt)}.` : `It expires on ${dayOf(lab.expiresAt)}.`,
+      lab.expired && lab.deleteAt ? ` If you decline, it is deleted ${daysLeft(lab.deleteAt)}.` : ''),
+    h('label', { class: 'field' }, h('span', {}, 'Extend by (days)'), days)), [
+    h('button', { class: 'btn', onclick: () => d.close() }, 'Cancel'),
+    h('button', { class: 'btn danger', onclick: () => send(false) }, 'Decline'),
+    h('button', { class: 'btn primary', onclick: () => send(true) }, 'Approve')]);
+}
+
+// admin: requests for more time that wait for a decision
+function extensionRequests(labs) {
+  const waiting = isAdmin() ? labs.filter((l) => l.extension.status === 'pending') : [];
+  return waiting.length ? h('div', { class: 'section', style: 'margin-bottom:24px' }, h('h2', {}, 'Requests for more time'),
+    h('div', { class: 'card table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Lab'), h('th', {}, 'User'), h('th', {}, 'Reason'), h('th', {}, ''))),
+      h('tbody', {}, waiting.map((l) => h('tr', {},
+        h('td', {}, h('a', { class: 'lab-name', href: `#/labs/${encodeURIComponent(l.name)}` }, l.name), expiryNote(l)),
+        h('td', {}, l.owner.username), h('td', {}, l.extension.reason),
+        h('td', {}, h('div', { class: 'actions' }, h('button', { class: 'btn small primary', onclick: () => decideExtension(l) }, 'Decide…'))))))))) : null;
+}
+
+// admin: Manage menu for a lab copy (My labs and the lab page)
 function labMenu(lab) {
   const sel = h('select', { style: 'width:auto', disabled: !!lab.job || lab.status === 'Provisioning', onchange: () => {
     const action = sel.value; sel.value = '';
@@ -379,6 +445,7 @@ function ownerSelect(lab) {
     try {
       await api(`/api/labs/${encodeURIComponent(lab.name)}/owner`, { method: 'PUT', body: { userId: sel.value ? Number(sel.value) : null } });
       toast(`${lab.name} assigned to ${sel.value ? sel.selectedOptions[0].textContent : 'nobody'}`);
+      route();   // its expiry date changes with the owner
     } catch (e) { toast(e.message, true); }
   } }, h('option', { value: '' }, '— unassigned —'),
   (usersCache || []).map((u) => h('option', { value: u.id }, u.username)));
@@ -419,6 +486,131 @@ async function provision(t) {
   try {
     const r = await api(`/api/catalog/${encodeURIComponent(t.name)}/provision`, { method: 'POST' });
     toast(`Creating ${r.name}…`);
+    go(`#/jobs/${r.jobId}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+// ---------- blueprints: labs LabBuilder can build from scratch ----------
+const VM_TYPES = { pfsense: 'pfSense firewall', dc: 'Windows domain controller', winservers: 'Windows', vcenter: 'vCenter', esx: 'ESXi', nestedesx: 'ESXi',
+  centos: 'Linux', ubuntu: 'Ubuntu', proxmox: 'Proxmox', xcpng: 'XCP-ng', hvm: 'HPE VM Essentials', nutanix: 'Nutanix', vsims: 'ONTAP simulator',
+  ontapselecteval: 'ONTAP Select', storagegrid: 'StorageGRID', aiqum: 'Unified Manager', ovf: 'Appliance' };
+
+async function viewBlueprints() {
+  const { blueprints, quota, available } = await api('/api/blueprints');
+  const full = quota.max != null && quota.used >= quota.max;
+  // the ones that can be built first
+  const cards = [...blueprints].sort((a, b) => !!a.problem - !!b.problem).map((b) => ({ name: b.name, text: `${b.name} ${b.description} ${b.vms.map((vm) => vm.name).join(' ')}`.toLowerCase(),
+    el: h('div', { class: 'card lab-card' },
+      h('div', { class: 'thumb' }, diagram(b.name, b.hasDiagram)),
+      h('div', { class: 'body' },
+        h('div', { class: 'title' }, h('span', {}, b.name), b.custom ? h('span', { class: 'pill idle' }, 'Custom') : null),
+        h('div', { class: 'desc' }, b.description || 'No description yet.'),
+        h('details', { class: 'lab-sub' }, h('summary', {}, `${b.vms.length} VMs · ${b.memoryGB} GB memory`),
+          h('ul', {}, b.vms.map((vm) => h('li', {}, `${vm.name}: ${VM_TYPES[vm.type] || vm.type}`)))),
+        b.problem ? h('div', { class: 'error-text' }, b.problem) : null),
+      h('div', { class: 'foot' }, h('button', { class: 'btn primary', disabled: full || !!b.problem,
+        title: full ? `You're at your limit of ${quota.max} lab(s)` : '', onclick: () => buildLab(b) }, 'Build'),
+        b.custom ? [h('a', { class: 'btn', href: `#/blueprints/edit/${b.name}` }, 'Edit'),
+          h('button', { class: 'btn danger', onclick: () => deleteBlueprint(b) }, 'Delete')] : null)) }));
+  const search = h('input', { type: 'text', placeholder: 'Find a blueprint or VM', 'aria-label': 'Find a blueprint or VM', style: 'max-width:260px', oninput: () => {
+    for (const c of cards) c.el.hidden = !c.text.includes(search.value.trim().toLowerCase());
+  } });
+  render(
+    pageHead('Blueprints', isAdmin() ? 'Labs that LabBuilder builds from scratch. Users only see the ones you grant them.'
+      : `Labs you can have built from scratch. You are using ${quota.used} of ${quota.max} lab slot(s).`, cards.length > 6 ? search : null,
+      isAdmin() && available ? h('a', { class: 'btn primary', href: '#/blueprints/new' }, 'New custom lab') : null),
+    cards.length ? h('div', { class: 'grid' }, cards.map((c) => c.el))
+      : h('div', { class: 'card empty' }, h('h2', {}, 'Nothing here yet'), h('p', {}, !available ? 'LabBuilder is not set up for this portal.'
+        : isAdmin() ? 'No blueprints were found in LabBuilder.' : 'Ask an administrator to give you access to a blueprint.')));
+}
+
+async function deleteBlueprint(b) {
+  if (!await confirmBox('Delete custom lab', `Delete the blueprint ${b.name}? Nobody can build it any more. Labs already built from it stay.`, 'Delete', true)) return;
+  try { await api(`/api/custom-blueprints/${b.name}`, { method: 'DELETE' }); toast(`Deleted ${b.name}`); route(); }
+  catch (e) { toast(e.message, true); }
+}
+
+// admin: put a lab together from parts. It is saved as a blueprint (the runner checks it, see linux/composer.py).
+async function viewComposer(name) {
+  const [opts, { blueprints }, inv] = await Promise.all([api('/api/composer'), api('/api/blueprints'), api('/api/inventory')]);
+  const normal = (sizes) => Object.fromEntries(Object.entries(sizes).map(([k, v]) => [k, v[1]]));
+  let spec = { name: 'lab_', net2: false, dc: { version: opts.windows[0][0] }, jump: { version: opts.windows[0][0], ...normal(opts.jumpSizes) }, objects: [] };
+  if (name) {
+    const b = blueprints.find((x) => x.name === name && x.custom);
+    if (!b) { render(errorBox('Custom lab not found.')); return; }
+    spec = structuredClone(b.custom);
+  }
+  const version = (o, versions, host) => {
+    if (!versions.some(([v]) => v === o.version)) o.version = '';   // its installer is gone
+    const sel = h('select', { 'aria-label': `Version of ${host}`, onchange: () => { o.version = sel.value; } },
+      o.version ? null : h('option', { value: '' }, 'Pick a version'), versions.map(([v, l]) => h('option', { value: v }, l)));
+    sel.value = o.version;
+    return sel;
+  };
+  const size = (o, key, sizes, host, label) => sizes[key] ? h('input', { type: 'number', min: sizes[key][0], max: sizes[key][2], value: o[key], 'aria-label': `${label} of ${host}`,
+    oninput: (e) => { o[key] = e.target.valueAsNumber; total(); } }) : h('span', { class: 'muted' }, '—');
+  const flag = (o, key, label, host) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!o[key], 'aria-label': `${label}: ${host}`, onchange: (e) => { o[key] = e.target.checked; } }), label);
+  const row = (what, nameCell, o, versions, sizes, host, extra, remove) => h('tr', {}, h('td', {}, what), h('td', {}, nameCell),
+    h('td', {}, versions ? version(o, versions, host) : h('span', { class: 'muted' }, '—')),
+    h('td', {}, size(o, 'memoryGB', sizes, host, 'Memory')), h('td', {}, size(o, 'cpus', sizes, host, 'CPUs')), h('td', {}, size(o, 'diskGB', sizes, host, 'Disk')),
+    h('td', {}, extra), h('td', {}, remove));
+  const rows = h('tbody'), sum = h('p', { class: 'muted' }), problem = h('div', { class: 'error-text', role: 'alert' });
+  const total = () => {
+    const need = opts.fixedGB + [spec.jump, ...spec.objects].reduce((n, o) => n + (o.memoryGB || (o.type && opts.types[o.type].fixedGB) || 0), 0);
+    const c = inv.capacity;
+    sum.textContent = `${3 + spec.objects.length} VMs, ${need} GB memory.${c ? ` ${Math.max(Math.floor(c.memTotalGB - c.memUsedGB), 0)} GB is free now.` : ''}`;
+  };
+  const draw = () => {
+    rows.replaceChildren(
+      row('Firewall (pfSense)', 'gateway', {}, null, {}, 'gateway', 'Always included'),
+      row('Domain controller', 'dc01', spec.dc, opts.windows, {}, 'dc01', 'Always included'),
+      row('Jump server', 'jump01', spec.jump, opts.windows, opts.jumpSizes, 'jump01', 'Always included'),
+      ...spec.objects.map((o) => {
+        const t = opts.types[o.type];
+        return row(t.label, h('input', { type: 'text', value: o.name, maxlength: 15, spellcheck: 'false', autocomplete: 'off', 'aria-label': `Name of ${t.label}`, oninput: (e) => { o.name = e.target.value.trim(); } }),
+          o, t.versions, t.sizes, o.name,
+          [o.type === 'windows' ? flag(o, 'joinDomain', 'Join the domain', o.name) : null,
+            spec.net2 && ['windows', 'linux', 'esx'].includes(o.type) ? flag(o, 'net2', 'Second network', o.name) : null],
+          h('button', { class: 'btn small', 'aria-label': `Remove ${o.name}`, onclick: () => { spec.objects.splice(spec.objects.indexOf(o), 1); draw(); } }, 'Remove'));
+      }));
+    adds.replaceChildren(...Object.entries(opts.types).map(([type, t]) => {
+      const full = spec.objects.filter((o) => o.type === type).length >= t.max;
+      return h('button', { class: 'btn', disabled: full || !t.versions.length, title: !t.versions.length ? 'No installer for this in LabBuilder' : full ? `${t.max} at most` : '', onclick: () => {
+        let n = 1;
+        while (spec.objects.some((o) => o.name === t.name + n)) n++;
+        spec.objects.push({ type, name: t.name + n, version: t.versions[0][0], ...normal(t.sizes), ...(type === 'windows' ? { joinDomain: true } : {}) });
+        draw();
+      } }, `+ ${t.label}`);
+    }));
+    total();
+  };
+  const adds = h('div', { class: 'toolbar' });
+  const nameInput = h('input', { type: 'text', value: spec.name, maxlength: 28, spellcheck: 'false', autocomplete: 'off', oninput: () => { spec.name = nameInput.value.trim(); } });
+  const save = h('button', { class: 'btn primary', onclick: async () => {
+    problem.textContent = ''; save.disabled = true; save.textContent = 'Saving…';
+    try {
+      await api('/api/custom-blueprints', { method: 'POST', body: { spec, replace: name || null } });
+      toast(`Saved ${spec.name}`); go('#/blueprints');
+    } catch (e) { problem.textContent = e.message; save.disabled = false; save.textContent = 'Save'; }
+  } }, 'Save');
+  draw();
+  render(
+    pageHead(name ? `Edit ${name}` : 'New custom lab', 'It is saved as a blueprint that only admins see, until you grant it to a user.'
+      + (name ? ' Labs already built from it do not change. If you rename it, the users you granted it to keep it.' : '')),
+    h('div', { class: 'card pad' },
+      h('label', { class: 'field', style: 'max-width:340px' }, h('span', {}, 'Blueprint name'), nameInput,
+        h('span', { class: 'muted' }, 'lab_ and up to 24 small letters, digits or underscores')),
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: spec.net2, onchange: (e) => { spec.net2 = e.target.checked; draw(); } }), 'Add a second network (192.168.10.0/24)')),
+    h('div', { class: 'section card table-wrap' }, h('table', { class: 'composer' }, h('thead', {}, h('tr', {}, ['Object', 'Name', 'Version', 'Memory (GB)', 'CPUs', 'Disk (GB)', 'Options', ''].map((x) => h('th', {}, x)))), rows)),
+    h('div', { class: 'section' }, h('h2', {}, 'Add an object'), adds, sum, problem,
+      h('div', { class: 'toolbar' }, save, h('a', { class: 'btn', href: '#/blueprints' }, 'Cancel'))));
+}
+
+async function buildLab(b) {
+  if (!await confirmBox('Build lab', `Build your own ${b.name} from scratch? Installing its ${b.vms.length} VMs can take hours. One lab is built at a time, so it may have to wait.`, 'Build')) return;
+  try {
+    const r = await api('/api/builds', { method: 'POST', body: { blueprint: b.name } });
+    toast(`Building ${r.name}…`);
     go(`#/jobs/${r.jobId}`);
   } catch (e) { toast(e.message, true); }
 }
@@ -507,16 +699,23 @@ function editDescription(t) {
     } }, 'Save')]);
 }
 
+// Where a user gets a lab: the catalog, or without ONTAP (no copies) the blueprints, if they may build
+function getLab(label) {
+  if (state.me.site.cloning) return h('a', { class: 'btn primary', href: '#/catalog' }, label);
+  return state.me.user.mayBuild ? h('a', { class: 'btn primary', href: '#/blueprints' }, 'Build a lab') : null;
+}
+
 async function viewLabs() {
   if (isAdmin()) usersCache = await api('/api/users');
   const inv = await loadInventory();
   render(
-    pageHead(isAdmin() ? 'All lab copies' : 'My labs',
-      isAdmin() ? 'Every provisioned copy. Assign an owner to hand a lab to a user.' : `${inv.quota.used} of ${inv.quota.max} lab slot(s) used.`,
-      h('a', { class: 'btn primary', href: '#/catalog' }, 'Get another lab')),
+    pageHead('My labs',
+      isAdmin() ? 'Every copy and every built lab. Assign an owner to hand a lab to a user.' : `${inv.quota.used} of ${inv.quota.max} lab slot(s) used.`,
+      getLab('Get another lab')),
     inventoryNotice(inv),
+    extensionRequests(inv.labs),
     inv.labs.length ? labsTable(inv.labs, false)
-      : h('div', { class: 'card empty' }, h('h2', {}, 'No labs yet'), h('a', { class: 'btn primary', href: '#/catalog' }, 'Open catalog')));
+      : h('div', { class: 'card empty' }, h('h2', {}, 'No labs yet'), getLab('Open catalog')));
   every(15000, () => { if (location.hash === '#/labs') softRefresh(viewLabs); });
 }
 
@@ -526,16 +725,19 @@ async function viewLab(name) {
   if (!lab) { render(errorBox('Lab not found, or you do not have access to it.')); return; }
   const jobs = await api(`/api/jobs?target=${encodeURIComponent(name)}&limit=20`);
   render(
-    pageHead(lab.name, lab.description || `Copy of ${lab.template}`, ...labButtons(lab, false), isAdmin() ? labMenu(lab) : null),
+    pageHead(lab.name, lab.description || `${lab.built ? 'Built from' : 'Copy of'} ${lab.template}`, ...labButtons(lab, false), isAdmin() && !lab.built ? labMenu(lab) : null),
     inventoryNotice(inv),
     h('div', { class: 'tiles' },
-      h('div', { class: 'card tile' }, h('div', { class: 'label' }, 'Status'), h('div', { style: 'margin-top:8px' }, statusPill(lab.status, lab.job))),
+      h('div', { class: 'card tile' }, h('div', { class: 'label' }, 'Status'), h('div', { style: 'margin-top:8px' }, statusPill(lab.status, lab.job)), buildFailedNote(lab)),
       h('div', { class: 'card tile' }, h('div', { class: 'label' }, 'Gateway (WAN)'), h('div', { class: 'value mono', style: 'font-size:20px' }, lab.gatewayIp || '—')),
       h('div', { class: 'card tile' }, h('div', { class: 'label' }, 'Virtual machines'), h('div', { class: 'value' }, String(lab.vmCount || 0))),
-      h('div', { class: 'card tile' }, h('div', { class: 'label' }, 'Template'), h('div', { class: 'value', style: 'font-size:18px' }, lab.template),
-        isAdmin() ? h('div', { class: 'sub' }, lab.owner ? `owner: ${lab.owner.username}` : 'unassigned') : null)),
+      h('div', { class: 'card tile' }, h('div', { class: 'label' }, lab.built ? 'Blueprint' : 'Template'), h('div', { class: 'value', style: 'font-size:18px' }, lab.template),
+        isAdmin() ? h('div', { class: 'sub' }, lab.owner ? `owner: ${lab.owner.username}` : 'unassigned') : null),
+      lab.expiresAt ? h('div', { class: 'card tile' }, h('div', { class: 'label' }, lab.expired ? 'Expired' : 'Expires'), h('div', { class: 'value', style: 'font-size:18px' }, dayOf(lab.expiresAt)), expiryNote(lab),
+        lab.extension.status !== 'pending' ? (isAdmin() ? null : h('button', { class: 'btn small', style: 'margin-top:8px', onclick: () => requestExtension(lab) }, 'Request more time'))
+          : isAdmin() ? h('button', { class: 'btn small primary', style: 'margin-top:8px', onclick: () => decideExtension(lab) }, 'Decide…') : null) : null),
     vmSection(lab.vms || [], lab.status === 'Provisioning' ? 'The VMs appear once provisioning finishes.' : 'No VMs found.'),
-    snapshotsSection(lab),
+    lab.built ? null : snapshotsSection(lab),
     lab.hasDiagram ? h('div', { class: 'section card', style: 'overflow:hidden' }, h('img', { src: `/api/diagram/${encodeURIComponent(lab.template)}`, alt: 'Lab topology', style: 'width:100%;display:block' })) : null,
     h('div', { class: 'section' }, h('h2', {}, 'History'), jobsTable(jobs)));
   every(10000, () => { if (location.hash === `#/labs/${encodeURIComponent(name)}` || location.hash === `#/labs/${name}`) softRefresh(() => viewLab(name)); });
@@ -612,13 +814,13 @@ function jobsTable(jobs, emptyText) {
       h('td', {}, jobLabel(j.action)),
       h('td', { class: 'mono' }, j.target),
       h('td', {}, jobPill(j.status)),
-      isAdmin() ? h('td', {}, j.username || '') : null,
+      isAdmin() ? h('td', {}, j.username || 'portal') : null,
       h('td', { class: 'muted' }, when(j.created_at)))))));
 }
 
 async function viewJobs() {
   const jobs = await api('/api/jobs?limit=100');
-  render(pageHead('Activity', isAdmin() ? 'Every provisioning and power job.' : 'Your provisioning and power jobs.'), jobsTable(jobs));
+  render(pageHead('Activity', isAdmin() ? 'Every build, provisioning and power job.' : 'Your build, provisioning and power jobs.'), jobsTable(jobs));
   every(10000, () => { if (location.hash === '#/jobs') softRefresh(viewJobs); });
 }
 
@@ -676,56 +878,70 @@ async function viewAccount() {
 }
 
 async function viewUsers() {
-  const [users, inv] = await Promise.all([api('/api/users'), loadInventory()]);
+  const [users, inv, bp] = await Promise.all([api('/api/users'), loadInventory(), api('/api/blueprints')]);
   const templates = inv.templates.map((t) => t.name);
+  const blueprints = bp.blueprints.filter((b) => !b.problem).map((b) => b.name);
   render(
-    pageHead('Users', 'Create accounts, choose which catalog labs each person can launch, and how many copies they may hold.',
-      h('button', { class: 'btn primary', onclick: () => editUser(null, templates) }, 'New user')),
+    pageHead('Users', 'Create accounts, choose which labs each person can copy or build, and how many they may have.',
+      h('button', { class: 'btn primary', onclick: () => editUser(null, templates, blueprints) }, 'New user')),
     h('div', { class: 'card table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, 'User'), h('th', {}, 'Role'), h('th', {}, 'Labs'), h('th', {}, 'Access'), h('th', {}, 'Last sign-in'), h('th', {}, ''))),
       h('tbody', {}, users.map((u) => h('tr', {},
         h('td', {}, h('div', { class: 'lab-name' }, u.username), h('div', { class: 'lab-sub' }, u.display_name || '')),
         h('td', {}, u.disabled ? h('span', { class: 'pill bad' }, 'disabled') : h('span', { class: 'pill ' + (u.role === 'admin' ? 'warn' : 'idle') }, u.role)),
         h('td', {}, u.role === 'admin' ? `${u.labs}` : `${u.labs} / ${u.max_labs}`),
-        h('td', { class: 'lab-sub' }, u.role === 'admin' ? 'everything' : (u.grants.length ? u.grants.join(', ') : 'none')),
+        h('td', { class: 'lab-sub' }, u.role === 'admin' ? 'everything' : [h('div', {}, u.grants.length ? u.grants.join(', ') : 'none'),
+          u.may_build ? h('div', {}, `May build: ${u.blueprints.length ? u.blueprints.join(', ') : 'nothing chosen yet'}`) : null]),
         h('td', { class: 'muted' }, u.last_login_at ? when(u.last_login_at) : (u.must_change_password ? 'never (temp password)' : 'never')),
-        h('td', {}, h('div', { class: 'actions' }, h('button', { class: 'btn small', onclick: () => editUser(u, templates) }, 'Edit')))))))));
+        h('td', {}, h('div', { class: 'actions' }, h('button', { class: 'btn small', onclick: () => editUser(u, templates, blueprints) }, 'Edit')))))))));
 }
 
-function editUser(u, templates) {
+function editUser(u, templates, blueprints) {
   const isNew = !u;
   const username = h('input', { type: 'text', value: u ? u.username : '', disabled: !isNew, autocomplete: 'off' });
   const display = h('input', { type: 'text', value: u ? u.display_name : '' });
   const role = h('select', {}, h('option', { value: 'user' }, 'User'), h('option', { value: 'admin' }, 'Admin'));
   role.value = u ? u.role : 'user';
-  const maxLabs = h('input', { type: 'number', min: 0, max: 50, value: u ? u.max_labs : 1 });
+  const maxLabs = h('input', { type: 'number', min: 0, max: 50, value: u ? u.max_labs : 5 });
   const disabled = h('input', { type: 'checkbox', checked: u && u.disabled });
-  const boxes = templates.map((t) => h('input', { type: 'checkbox', value: t, checked: u && u.grants.includes(t) }));
-  const grants = h('div', { class: 'grants' }, boxes.map((b) => h('label', { class: 'check' }, b, h('span', { class: 'mono' }, b.value))));
-  const grantsField = h('div', { class: 'field' }, h('span', { style: 'display:block;font-size:13px;font-weight:600;color:var(--muted);margin-bottom:5px' }, 'Catalog labs this user can launch'), grants);
-  const syncRole = () => { grantsField.hidden = role.value === 'admin'; };
-  role.addEventListener('change', syncRole); syncRole();
+  const checkList = (title, names, chosen) => {
+    const boxes = names.map((t) => h('input', { type: 'checkbox', value: t, checked: chosen.includes(t) }));
+    const list = h('div', { class: 'grants' }, boxes.map((b) => h('label', { class: 'check' }, b, h('span', { class: 'mono' }, b.value))));
+    return { picked: () => boxes.filter((b) => b.checked).map((b) => b.value),
+      field: h('div', { class: 'field' }, h('span', { style: 'display:block;font-size:13px;font-weight:600;color:var(--muted);margin-bottom:5px' }, title), list) };
+  };
+  const copies = checkList('Catalog labs this user can launch', templates, u ? u.grants : []);
+  // keep a granted blueprint in the list while it can't be built (e.g. a missing ISO), or saving would drop it
+  const granted = u ? u.blueprints : [];
+  const builds = checkList('Blueprints this user can build', [...new Set([...blueprints, ...granted])].sort(), granted);
+  const mayBuild = h('input', { type: 'checkbox', checked: u && u.may_build });
+  const mayBuildField = h('label', { class: 'check' }, mayBuild, h('span', {}, 'May build labs from blueprints'));
+  const syncRole = () => {
+    copies.field.hidden = mayBuildField.hidden = role.value === 'admin';
+    builds.field.hidden = role.value === 'admin' || !mayBuild.checked;
+  };
+  role.addEventListener('change', syncRole); mayBuild.addEventListener('change', syncRole); syncRole();
 
   const body = h('div', {},
     h('label', { class: 'field' }, h('span', {}, 'Username'), username),
     h('label', { class: 'field' }, h('span', {}, 'Full name'), display),
     h('div', { style: 'display:grid;grid-template-columns:1fr 1fr;gap:12px' },
       h('label', { class: 'field' }, h('span', {}, 'Role'), role),
-      h('label', { class: 'field' }, h('span', {}, 'Max lab copies'), maxLabs)),
-    grantsField,
+      h('label', { class: 'field' }, h('span', {}, 'Max labs (copies and builds)'), maxLabs)),
+    copies.field, mayBuildField, builds.field,
     !isNew ? h('label', { class: 'check' }, disabled, h('span', {}, 'Account disabled (cannot sign in)')) : null);
 
   const save = async () => {
     try {
       let id = u && u.id;
       if (isNew) {
-        const r = await api('/api/users', { method: 'POST', body: { username: username.value.trim(), displayName: display.value, role: role.value, maxLabs: maxLabs.value } });
+        const r = await api('/api/users', { method: 'POST', body: { username: username.value.trim(), displayName: display.value, role: role.value, maxLabs: maxLabs.value, mayBuild: mayBuild.checked } });
         id = r.id;
-        await api(`/api/users/${id}/grants`, { method: 'PUT', body: { templates: boxes.filter((b) => b.checked).map((b) => b.value) } });
+        await api(`/api/users/${id}/grants`, { method: 'PUT', body: { templates: copies.picked(), blueprints: builds.picked() } });
         d.close(); showSecret('User created', username.value.trim(), r.temporaryPassword);
       } else {
-        await api(`/api/users/${id}`, { method: 'PATCH', body: { displayName: display.value, role: role.value, maxLabs: maxLabs.value, disabled: disabled.checked } });
-        await api(`/api/users/${id}/grants`, { method: 'PUT', body: { templates: boxes.filter((b) => b.checked).map((b) => b.value) } });
+        await api(`/api/users/${id}`, { method: 'PATCH', body: { displayName: display.value, role: role.value, maxLabs: maxLabs.value, mayBuild: mayBuild.checked, disabled: disabled.checked } });
+        await api(`/api/users/${id}/grants`, { method: 'PUT', body: { templates: copies.picked(), blueprints: builds.picked() } });
         d.close(); toast('Saved');
       }
       viewUsers();
@@ -735,7 +951,7 @@ function editUser(u, templates) {
   if (!isNew) {
     buttons.push(h('button', { class: 'btn danger', style: 'margin-right:auto', onclick: async () => {
       d.close();
-      if (!await confirmBox('Delete user', `Delete ${u.username}? Their lab copies stay and become unassigned.`, 'Delete', true, u.username)) return;
+      if (!await confirmBox('Delete user', `Delete ${u.username}? Their labs stay and become unassigned.`, 'Delete', true, u.username)) return;
       try { await api(`/api/users/${u.id}`, { method: 'DELETE' }); toast('User deleted'); viewUsers(); } catch (e) { toast(e.message, true); }
     } }, 'Delete'));
     buttons.push(h('button', { class: 'btn', onclick: async () => {
