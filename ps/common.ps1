@@ -23,10 +23,16 @@ function Connect-Lab {
     $null = Set-PowerCLIConfiguration -Scope Session -InvalidCertificateAction Ignore -ParticipateInCEIP $false `
         -DisplayDeprecationWarnings $false -Confirm:$false
     $vc = Import-Clixml (Join-Path $PortalRoot 'data\vcenter.cred.xml')
-    $nc = Import-Clixml (Join-Path $PortalRoot 'data\ontap.cred.xml')
     $null = Connect-VIServer -Server (Get-VIServerName) -Credential $vc
-    $null = Connect-NcController $Cfg.ontap.cluster -Vserver $Cfg.ontap.svm -Credential $nc
+    if (Test-Ontap) {
+        $nc = Import-Clixml (Join-Path $PortalRoot 'data\ontap.cred.xml')
+        $null = Connect-NcController $Cfg.ontap.cluster -Vserver $Cfg.ontap.svm -Credential $nc
+    }
 }
+
+# Without ONTAP (ontap.cluster empty) there is nothing to clone: the portal lists, starts, stops and
+# deletes built labs, whose VMs are on a local datastore (vcenter.vmDatastore, LabBuilder's lab_vm_datastore).
+function Test-Ontap { [bool]"$($Cfg.ontap.cluster)" }
 
 # A standalone ESXi host (vcenter.esxiHost) has no vCenter: no cluster, DRS, vApps or distributed switches,
 # but it has resource pools. The same test as LabBuilder's post.yml: there is no vCenter address, or the
@@ -256,8 +262,8 @@ function Get-BuiltLab([string]$name) {
     $mine = { param($n) $n -eq $name -or (& $own $n) }          # a network can also have just the lab's name
     $own = { param($n) "$n".StartsWith("${name}_", [StringComparison]::OrdinalIgnoreCase) }
     $svm = $Cfg.ontap.svm
-    $vols = @(Get-NcVol -Vserver $svm)
-    if (-not $vols.Count) { throw "ONTAP lists no volumes on $svm; refusing." }
+    $vols = @(if (Test-Ontap) { Get-NcVol -Vserver $svm })
+    if ((Test-Ontap) -and -not $vols.Count) { throw "ONTAP lists no volumes on $svm; refusing." }
     $volume = $vols | Where-Object { $_.Name -eq $name }
     if ($volume.VolumeCloneAttributes.VolumeCloneParentAttributes.Name) { throw "$name is a lab copy, not a built lab; refusing." }
     $copies = @($vols | Where-Object { $_.VolumeCloneAttributes.VolumeCloneParentAttributes.Name -eq $name })
@@ -272,8 +278,11 @@ function Get-BuiltLab([string]$name) {
     $inApp = @(if ($vapp) { $vapp | Get-VM | ForEach-Object Id })
     $all = @(Get-VM)
     $path = { param($vm) "$($vm.ExtensionData.Config.Files.VmPathName)" }
+    # without ONTAP, LabBuilder puts each VM in a folder named after it on the local datastore
+    $local = if (-not (Test-Ontap) -and $Cfg.vcenter.vmDatastore) { "[$($Cfg.vcenter.vmDatastore)] ${name}_" }
     $onLab = { param($p) $p.StartsWith("[$name] ", [StringComparison]::OrdinalIgnoreCase) -or
-        $p.StartsWith("[$($Cfg.ontap.datastore)] $name/", [StringComparison]::OrdinalIgnoreCase) }
+        $p.StartsWith("[$($Cfg.ontap.datastore)] $name/", [StringComparison]::OrdinalIgnoreCase) -or
+        ($local -and $p.StartsWith($local, [StringComparison]::OrdinalIgnoreCase)) }
     $vms = @($all | Where-Object { $inApp -contains $_.Id -or (& $onLab (& $path $_)) -or (& $own $_.Name) })
     foreach ($vm in $vms) {
         if (-not (& $own $vm.Name)) { throw "VM $($vm.Name) is in this lab but is not named after it; move it out first." }

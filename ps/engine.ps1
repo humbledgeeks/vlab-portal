@@ -27,8 +27,11 @@ foreach ($f in $FormerNames) { Assert-LabName $f }
 if ($Snapshot -and $Snapshot -notmatch '^[A-Za-z0-9_.:+-]{1,255}$') { throw "Invalid snapshot name '$Snapshot'." }
 $svm = $Cfg.ontap.svm
 
-Say "Connecting to $(Get-VIServerName) and $($Cfg.ontap.cluster)..."
+Say "Connecting to $(Get-VIServerName)$(if (Test-Ontap) { " and $($Cfg.ontap.cluster)" })..."
 Connect-Lab
+if (-not (Test-Ontap) -and $Action -notin 'start', 'stop', 'kill', 'destroy-built') {
+    throw "$Action needs ONTAP, and this portal has none (ontap.cluster is empty)."
+}
 
 function Get-Vol([string]$name) { Get-NcVol -Name $name -Vserver $svm -ErrorAction SilentlyContinue }
 
@@ -248,8 +251,13 @@ switch ($Action) {
         foreach ($r in $parts.Rules) { Remove-DrsVMHostRule -Rule $r -Confirm:$false; Say ":: removed host rule $($r.Name)" }
         foreach ($g in $parts.Groups) { Remove-DrsClusterGroup -DrsClusterGroup $g -Confirm:$false; Say ":: removed host rule group $($g.Name)" }
         foreach ($vm in $parts.VMs) {
-            Remove-VM -VM $vm -Confirm:$false               # inventory only; the files go with the volume
-            Say ":: unregistered $($vm.Name)"
+            if (Test-Ontap) {
+                Remove-VM -VM $vm -Confirm:$false               # inventory only; the files go with the volume
+                Say ":: unregistered $($vm.Name)"
+            } else {
+                Remove-VM -VM $vm -DeletePermanently -Confirm:$false   # no volume: its files on the local datastore go too
+                Say ":: deleted $($vm.Name) and its files"
+            }
         }
         if ($parts.VApp) { Remove-LabContainer $parts.VApp; Say "Removed $(Get-LabContainerKind) $Lab" }
         foreach ($p in $parts.Networks) {
